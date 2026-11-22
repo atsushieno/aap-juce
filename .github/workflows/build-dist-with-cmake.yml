@@ -79,7 +79,7 @@ jobs:
 
   osx-build:
     name: build on osx
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       HOST_TOOLS: ${{ inputs.host-tools }}
       SIGNING_ENABLED: ${{ secrets.SIGNING_KEY_BASE64 != '' }}
