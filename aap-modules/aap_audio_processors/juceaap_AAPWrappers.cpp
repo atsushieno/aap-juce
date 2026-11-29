@@ -11,7 +11,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "aap/android-audio-plugin.h"
 #include "aap/core/host/plugin-host.h"
-#include "aap/unstable/logging.h"
+#include "aap/core/local_logging.h"
 #include "aap/ext/presets.h"
 #include "aap/ext/state.h"
 #include "aap/ext/midi.h"
