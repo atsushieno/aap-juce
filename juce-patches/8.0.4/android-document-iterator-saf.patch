@@ -1,0 +1,34 @@
+diff --git a/modules/juce_core/native/juce_AndroidDocument_android.cpp b/modules/juce_core/native/juce_AndroidDocument_android.cpp
+--- a/modules/juce_core/native/juce_AndroidDocument_android.cpp
++++ b/modules/juce_core/native/juce_AndroidDocument_android.cpp
+@@ -1013,11 +1013,11 @@
+     using Detail = AndroidDocumentDetail;
+ 
+    #if JUCE_ANDROID
+-    if (getAndroidSDKVersion() == 21)
+-    {
+-        if (auto uri = dir.getNativeInfo().uri)
+-            return Utils::makeWithEngine (Detail::makeDocumentsContractIteratorEngine (uri));
+-    }
++    // AAP: a tree/document backed by a content:// URI (fromTree()/fromDocument()) has no local
++    // file path, so getUrl().getLocalFile() below finds nothing; this used to be worked around
++    // only on API 21, but the same empty-path problem applies on every SDK version.
++    if (auto uri = dir.getNativeInfo().uri)
++        return Utils::makeWithEngine (Detail::makeDocumentsContractIteratorEngine (uri));
+    #endif
+ 
+     return Utils::makeWithEngineInplace<Detail::DirectoryIteratorEngine> (dir.getUrl().getLocalFile(), false);
+@@ -1031,11 +1031,8 @@
+     using Detail = AndroidDocumentDetail;
+ 
+    #if JUCE_ANDROID
+-    if (getAndroidSDKVersion() == 21)
+-    {
+-        if (auto uri = dir.getNativeInfo().uri)
+-            return Utils::makeWithEngine (Detail::RecursiveEngine { uri });
+-    }
++    if (auto uri = dir.getNativeInfo().uri)
++        return Utils::makeWithEngine (Detail::RecursiveEngine { uri });
+    #endif
+ 
+     return Utils::makeWithEngineInplace<Detail::DirectoryIteratorEngine> (dir.getUrl().getLocalFile(), true);

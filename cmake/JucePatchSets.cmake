@@ -61,30 +61,73 @@ function(aap_juce_get_juce_patches out_var)
         set(popup-touch "juce-patches/7.0.11/popup-menu-touch-release-swallow.patch")
         set(bytecode "juce-patches/7.0.12/juce-component-peer-view-touch-bytecode.patch")
         list(APPEND fixes jni detach cgwindow)
-    elseif(arg_VERSION MATCHES "^8\\.0\\.(9|10|12|15)$" OR arg_VERSION STREQUAL "9.0.0")
+    elseif(arg_VERSION MATCHES "^8\\.0\\.(4|9|10|12|15)$" OR arg_VERSION STREQUAL "9.0.0")
         if(arg_VERSION MATCHES "^8\\.0\\.(9|10)$")
             set(ui "8.0.10/support-plugin-ui.patch")
+        elseif(arg_VERSION STREQUAL "8.0.4")
+            set(ui "8.0.4/support-plugin-ui.patch")
         else()
             set(ui "8.0.12/support-plugin-ui.patch")
         endif()
         set(touch "8.0.12/juce-component-peer-view-touch.patch")
+        # 8.0.4 predates the handleMultiPointerEvent refactor that 8.0.12's touch patch targets;
+        # its ComponentPeerView.java still has 7.0.11's shape, whose patch applies as-is.
+        if(arg_VERSION STREQUAL "8.0.4")
+            set(touch "7.0.11/juce-component-peer-view-touch.patch")
+        endif()
         set(lifecycle "8.0.12/component-peer-view-unregister-lifecycle-callbacks.patch")
         set(jni "juce-patches/8.0.12/export-jni-symbols.patch")
         set(detach "juce-patches/8.0.12/disable-detach-current-thread.patch")
-        set(peer "juce-patches/8.0.12/embedded-peer-window-guard.patch")
+        # 8.0.4 still sets the window-insets listener directly on the view (no
+        # getCurrentOrMainActivity()->decorView lookup), so it has no null-activity hazard to guard.
+        if(NOT arg_VERSION STREQUAL "8.0.4")
+            set(peer "juce-patches/8.0.12/embedded-peer-window-guard.patch")
+        endif()
         set(desktop "juce-patches/8.0.12/desktop-window-without-activity.patch")
+        # 8.0.4's constructor has no userDidSupplyParent/getCurrentOrMainActivity() to hook; the fix
+        # is re-authored against its plain nativeViewHandle-vs-viewGroupIsWindow branch instead.
+        if(arg_VERSION STREQUAL "8.0.4")
+            set(desktop "juce-patches/8.0.4/desktop-window-without-activity.patch")
+        endif()
         set(activity "juce-patches/8.0.12/activity-launch-without-activity.patch")
+        # 8.0.4's ActivityLifecycleCallbacks is itself the AndroidInterfaceImplementer (no separate
+        # forwarder object), so 8.0.12's HostActivity (which inherits both) is ambiguous there;
+        # it is re-authored to register directly and keep the timeout Runnable as its own implementer.
+        if(arg_VERSION STREQUAL "8.0.4")
+            set(activity "juce-patches/8.0.4/activity-launch-without-activity.patch")
+        endif()
         set(popup "juce-patches/8.0.12/popup-menu-android.patch")
+        # 8.0.4's Component::setOpaque() still calls the single-argument addToDesktop() (dropping
+        # the native handle) when a heavyweight peer exists, same as 7.0.11; reuse its setOpaque-
+        # before-addToDesktop ordering fix instead of 8.0.12's, which omits it as already fixed.
+        if(arg_VERSION STREQUAL "8.0.4")
+            set(popup "juce-patches/7.0.11/popup-menu-android.patch")
+        endif()
         set(lightweight "juce-patches/8.0.12/popup-menu-lightweight-android.patch")
         set(saf "juce-patches/9.0.0/android-document-iterator-saf.patch")
-        if(arg_VERSION STREQUAL "8.0.15" OR arg_VERSION STREQUAL "9.0.0")
+        if(arg_VERSION MATCHES "^8\\.0\\.15$" OR arg_VERSION STREQUAL "9.0.0")
             set(lightweight "juce-patches/8.0.15/popup-menu-lightweight-android.patch")
             set(bytecode "juce-patches/8.0.15/juce-component-peer-view-touch-bytecode.patch")
+        endif()
+        if(arg_VERSION STREQUAL "8.0.4")
+            # 8.0.15's lightweight-popup hunk targets code that has moved by then; 8.0.12's
+            # context still matches 8.0.4's juce_PopupMenu.cpp.
+            set(lightweight "juce-patches/8.0.12/popup-menu-lightweight-android.patch")
+            # 8.0.4 already routes content:// URIs through DocumentsContract, but only on API 21;
+            # this drops that SDK-version gate instead of 9.0.0's unconditional version.
+            set(saf "juce-patches/8.0.4/android-document-iterator-saf.patch")
+            # The dex blob is the compiled form of ComponentPeerView.java after the touch/lifecycle
+            # patches above; regenerated to match 7.0.11's touch patch via
+            # tools/update-juce-java-bytecode.sh (see that script's own comment).
+            set(bytecode "juce-patches/8.0.4/juce-component-peer-view-touch-bytecode.patch")
         endif()
         if(arg_VERSION STREQUAL "9.0.0")
             set(popup "juce-patches/9.0.0/popup-menu-android.patch")
         endif()
-        list(APPEND fixes jni detach peer desktop activity)
+        list(APPEND fixes jni detach desktop activity)
+        if(peer)
+            list(APPEND fixes peer)
+        endif()
     else()
         message(FATAL_ERROR
             "No predefined AAP JUCE patch set for ${arg_VERSION}. "
