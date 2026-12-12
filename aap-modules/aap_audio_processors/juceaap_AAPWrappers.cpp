@@ -7,6 +7,7 @@
 #include <map>
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <unordered_set>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "aap/android-audio-plugin.h"
@@ -152,10 +153,19 @@ class JuceAAPWrapper : public JuceAAPAndroidViewSupport, juce::AudioPlayHead, ju
     std::vector<float> last_parameter_values{};
 
 #if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
-    juce::AudioPlayHead::PositionInfo play_head_position;
+    using PlayHeadPosition = juce::AudioPlayHead::PositionInfo;
 #else
-    juce::AudioPlayHead::CurrentPositionInfo play_head_position;
+    using PlayHeadPosition = juce::AudioPlayHead::CurrentPositionInfo;
 #endif
+    PlayHeadPosition play_head_position;
+
+    static double getPlayHeadBpm(const PlayHeadPosition& position) {
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+        return position.getBpm().orFallback(120.0);
+#else
+        return position.bpm;
+#endif
+    }
     int android_preferred_view_width{0};
     int android_preferred_view_height{0};
     JavaVM* jvm{nullptr};
@@ -764,7 +774,6 @@ public:
         explicit LatencyNotifier(JuceAAPWrapper& owner) : owner(owner) {}
         void handleAsyncUpdate() override { owner.sendLatencyChanged(); }
     } latency_notifier{*this};
-    int32_t current_bpm = 120; // FIXME: provide way to adjust it
     int32_t default_time_division = 192;
 
     uint8_t sysex_buffer[4096];
@@ -953,21 +962,88 @@ public:
                                            *raw, *(raw + 1), *(raw + 2), *(raw + 3));
     }
 
-    void processMidiInputs(aap_buffer_t *audioBuffer, int32_t frameCount) {
-
+    double processMidiInputs(aap_buffer_t *audioBuffer, int32_t frameCount, PlayHeadPosition& nextPosition) {
         sysex_offset = 0;
-        auto midiInBuf = (AAPMidiBufferHeader*) audioBuffer->get_buffer(audioBuffer, aap_midi2_in_port);
-        auto umpStart = ((uint8_t*) midiInBuf) + sizeof(AAPMidiBufferHeader);
-        int32_t positionInJRTimestamp = 0;
+        juce_midi_messages.clear();
+        const auto capacity = audioBuffer->get_buffer_size(audioBuffer, aap_midi2_in_port);
+        auto* header = static_cast<AAPMidiBufferHeader*>(audioBuffer->get_buffer(audioBuffer, aap_midi2_in_port));
+        auto* umpStart = header ? reinterpret_cast<cmidi2_ump*>(header + 1) : nullptr;
+        const auto wordCount = header && capacity >= static_cast<int32_t>(sizeof(AAPMidiBufferHeader))
+                ? std::min<size_t>(header->length, capacity - sizeof(AAPMidiBufferHeader)) / sizeof(cmidi2_ump)
+                : 0;
+        uint64_t positionInJRTimestamp = 0;
+        auto timestampToFrame = [&] {
+            const auto sample = static_cast<double>(positionInJRTimestamp) * sample_rate /
+                                CMIDI2_JR_TIMESTAMP_TICKS_PER_SECOND;
+            return static_cast<int32_t>(std::min(sample, static_cast<double>(std::max(0, frameCount - 1))));
+        };
 
-        // Process parameter changes first. The rest is handled only if the JUCE plugin accepts MIDI.
-        CMIDI2_UMP_SEQUENCE_FOREACH(umpStart, midiInBuf->length, iter) {
-            auto ump = (cmidi2_ump*) (void*) iter;
+        double bpm = getPlayHeadBpm(play_head_position);
+        double tempoTimesFrames = 0.0;
+        int32_t lastTempoFrame = 0;
+        size_t wordsRead = 0;
+        // Playhead updates and parameter changes also apply to processors without MIDI input.
+        while (wordsRead < wordCount) {
+            auto* ump = umpStart + wordsRead;
+            const auto packetWords = cmidi2_ump_get_message_size_bytes(ump) / sizeof(cmidi2_ump);
+            if (packetWords > wordCount - wordsRead)
+                break;
+            wordsRead += packetWords;
+
+            const auto messageType = cmidi2_ump_get_message_type(ump);
+            if (messageType == CMIDI2_MESSAGE_TYPE_UTILITY &&
+                cmidi2_ump_get_status_code(ump) == CMIDI2_UTILITY_STATUS_JR_TIMESTAMP) {
+                positionInJRTimestamp += cmidi2_ump_get_jr_timestamp_timestamp(ump);
+                continue;
+            }
+            if (messageType == CMIDI2_MESSAGE_TYPE_FLEX_DATA) {
+                if (cmidi2_ump_get_status_byte(ump) != 0x10 || // Complete packet addressed to the group.
+                    cmidi2_ump_get_byte_at(ump, 2) != CMIDI2_FLEX_DATA_BANK_SETUP_AND_PERFORMANCE)
+                    continue;
+                const auto frame = timestampToFrame();
+                switch (cmidi2_ump_get_byte_at(ump, 3)) {
+                    case CMIDI2_FLEX_DATA_STATUS_SET_TEMPO: {
+                        const auto duration = cmidi2_ump_get_32_to_64(ump); // 10 ns per quarter note.
+                        if (duration == 0)
+                            continue;
+                        tempoTimesFrames += bpm * (frame - lastTempoFrame);
+                        lastTempoFrame = frame;
+                        bpm = 6'000'000'000.0 / duration;
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+                        nextPosition.setBpm(bpm);
+#else
+                        nextPosition.bpm = bpm;
+#endif
+                        break;
+                    }
+                    case CMIDI2_FLEX_DATA_STATUS_SET_TIME_SIGNATURE: {
+                        const auto numerator = cmidi2_ump_get_byte_at(ump, 4);
+                        const auto denominatorPower = cmidi2_ump_get_byte_at(ump, 5);
+                        if (numerator == 0 || denominatorPower >= std::numeric_limits<int>::digits)
+                            continue;
+                        const auto denominator = 1 << denominatorPower;
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+                        nextPosition.setTimeSignature(juce::AudioPlayHead::TimeSignature{numerator, denominator});
+#else
+                        nextPosition.timeSigNumerator = numerator;
+                        nextPosition.timeSigDenominator = denominator;
+#endif
+                        break;
+                    }
+                    default:
+                        continue;
+                }
+                // JUCE reports the position at the start of processBlock().
+                if (frame == 0)
+                    play_head_position = nextPosition;
+                continue;
+            }
 
             uint8_t paramGroup, paramChannel, paramKey{0}, paramExtra{0};
             uint16_t paramId;
             uint32_t paramValue;
-            if (readMidi2Parameter(&paramGroup, &paramChannel, &paramKey, &paramExtra, &paramId, &paramValue, ump)) {
+            if (messageType == CMIDI2_MESSAGE_TYPE_SYSEX8_MDS &&
+                readMidi2Parameter(&paramGroup, &paramChannel, &paramKey, &paramExtra, &paramId, &paramValue, ump)) {
                 auto normalizedValue = transportUint32ToJuceNormalized(paramId, paramValue);
                 auto param = findJUCEParameter(paramId);
                 if (param != nullptr) {
@@ -981,16 +1057,14 @@ public:
             }
         }
 
-        if (!juce_processor->acceptsMidi())
-            return;
+        const auto quarterNotes = (tempoTimesFrames + bpm * (frameCount - lastTempoFrame)) /
+                                  (60.0 * sample_rate);
+        if (!juce_processor->acceptsMidi() || wordsRead == 0)
+            return quarterNotes;
 
-        juce_midi_messages.clear();
-
-        // FIXME: for complete support for AudioPlayHead::CurrentPositionInfo, we would also
-        //   have to store bpm and timeSignature, based on MIDI messages.
-
+        positionInJRTimestamp = 0;
         // We could use cmidi2_convert_ump_to_midi1, but afterward we have to iterate midi1 bytes again...
-        CMIDI2_UMP_SEQUENCE_FOREACH(umpStart, midiInBuf->length, iter) {
+        CMIDI2_UMP_SEQUENCE_FOREACH(umpStart, wordsRead * sizeof(cmidi2_ump), iter) {
             auto ump = (cmidi2_ump*) iter;
             auto messageType = cmidi2_ump_get_message_type(ump);
             auto statusCode = cmidi2_ump_get_status_code(ump);
@@ -1003,12 +1077,7 @@ public:
 
             auto channel = cmidi2_ump_get_channel(ump);
             auto statusByte = statusCode | channel;
-            int32_t sampleNumber = static_cast<int32_t>(
-                    (positionInJRTimestamp * 1.0 / 31250.0) * sample_rate);
-            if (sampleNumber < 0)
-                sampleNumber = 0;
-            if (frameCount > 0 && sampleNumber >= frameCount)
-                sampleNumber = frameCount - 1;
+            const auto sampleNumber = timestampToFrame();
 
             switch (messageType) {
                 case CMIDI2_MESSAGE_TYPE_MIDI_1_CHANNEL:
@@ -1162,6 +1231,7 @@ public:
                 }
             }
         }
+        return quarterNotes;
     }
 
     void processMidiOutputs(aap_buffer_t* buffer) {
@@ -1273,8 +1343,10 @@ public:
         }
         resetJuceChannels(audioBuffer, frameCount);
 
-        if (aap_midi2_in_port >= 0)
-            processMidiInputs(audioBuffer, frameCount);
+        auto nextPosition = play_head_position;
+        const auto quarterNotes = aap_midi2_in_port >= 0
+                ? processMidiInputs(audioBuffer, frameCount, nextPosition)
+                : getPlayHeadBpm(play_head_position) * frameCount / (60.0 * sample_rate);
 
         // process data by the JUCE plugin
 #if ANDROID
@@ -1295,16 +1367,16 @@ public:
         }
 #endif
 
+        play_head_position = nextPosition;
+        const auto blockSeconds = static_cast<double>(frameCount) / sample_rate;
 #if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
         play_head_position.setTimeInSamples(play_head_position.getTimeInSamples().orFallback(0) + frameCount);
-        auto thisTimeInSeconds = 1.0 * frameCount / sample_rate;
-        play_head_position.setTimeInSeconds(play_head_position.getTimeInSeconds().orFallback(0.0) + thisTimeInSeconds);
-        play_head_position.setPpqPosition(play_head_position.getPpqPosition().orFallback(0.0) + play_head_position.getBpm().orFallback(120.0) / 60 * thisTimeInSeconds);
+        play_head_position.setTimeInSeconds(play_head_position.getTimeInSeconds().orFallback(0.0) + blockSeconds);
+        play_head_position.setPpqPosition(play_head_position.getPpqPosition().orFallback(0.0) + quarterNotes);
 #else
         play_head_position.timeInSamples += frameCount;
-        auto thisTimeInSeconds = 1.0 * frameCount / sample_rate;
-        play_head_position.timeInSeconds += thisTimeInSeconds;
-        play_head_position.ppqPosition += play_head_position.bpm / 60 * thisTimeInSeconds;
+        play_head_position.timeInSeconds += blockSeconds;
+        play_head_position.ppqPosition += quarterNotes;
 #endif
 
         clearMidiOutput(audioBuffer);

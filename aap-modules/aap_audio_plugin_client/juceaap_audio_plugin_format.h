@@ -22,6 +22,9 @@ class AndroidAudioPluginInstance : public juce::AudioPluginInstance, private juc
     int32_t aap_midi_in_port{-1}, aap_midi_out_port{-1};
     uint8_t midi_output_store[4096];
     uint32_t midi_buffer_size{4096};
+    // Last playhead values sent. MIDI meta events can independently update the plugin's timing.
+    uint32_t sent_playhead_tempo{0};
+    uint16_t sent_playhead_meter{0};
     int sample_rate;
     int block_size{0};
     // The last tail length that the plugin reported, for when it cannot be asked.

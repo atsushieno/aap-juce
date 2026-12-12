@@ -1,6 +1,7 @@
 #include "juceaap_audio_plugin_format.h"
 #include <sys/mman.h>
 
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <libgen.h>
@@ -113,13 +114,97 @@ static void fillPluginDescriptionFromNativeInstance(PluginDescription &descripti
         description.numOutputChannels += native->getBus(AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT, b)->getChannelCount();
 }
 
-static void* handleSysex7(uint64_t data, void* context) {
-    auto mbh = (AAPMidiBufferHeader*) context;
-    auto p = (uint32_t*) (void*) ((uint8_t*) mbh) + mbh->length + sizeof (mbh);
-    p[0] = data >> 32;
-    p[1] = data & 0xFFFFFFFF;
-    return nullptr;
+namespace {
+constexpr size_t flexDataWords = 4;
+
+uint32_t encodeTempo(double bpm) {
+    if (!std::isfinite(bpm) || bpm <= 0.0)
+        return 0;
+    const auto duration = std::round(6'000'000'000.0 / bpm); // 10 ns per quarter note.
+    return duration >= 1.0 && duration <= UINT32_MAX ? static_cast<uint32_t>(duration) : 0;
 }
+
+uint16_t encodeMeter(int numerator, int denominator) {
+    if (numerator <= 0 || numerator > UINT8_MAX || denominator <= 0 ||
+        (denominator & (denominator - 1)) != 0)
+        return 0;
+    int denominatorPower = 0;
+    while (denominator > 1) {
+        denominator >>= 1;
+        ++denominatorPower;
+    }
+    return static_cast<uint16_t>((numerator << 8) | denominatorPower);
+}
+
+void writeTempo(uint32_t* words, uint32_t duration) {
+    uint64_t first, second;
+    cmidi2_ump_flex_data_set_tempo_direct(0, 0, duration, &first, &second);
+    cmidi2_ump_write128(words, first, second);
+}
+
+void writeMeter(uint32_t* words, uint16_t meter, uint8_t thirtySecondNotes) {
+    uint64_t first, second;
+    cmidi2_ump_flex_data_set_time_signature(0, 0, meter >> 8, meter & 0xff, thirtySecondNotes,
+                                          &first, &second);
+    cmidi2_ump_write128(words, first, second);
+}
+
+struct UmpInputWriter {
+    uint32_t* next;
+    size_t wordsAvailable;
+    uint64_t lastTimestamp{0};
+
+    // Reserve all timestamp and event words together so a full buffer never leaves a partial event.
+    uint32_t* reserve(size_t eventWords, uint64_t timestamp) {
+        const auto delta = std::max(timestamp, lastTimestamp) - lastTimestamp;
+        const auto timestampWords = delta / UINT16_MAX + (delta % UINT16_MAX != 0);
+        if (timestampWords + eventWords > wordsAvailable)
+            return nullptr;
+
+        auto ticksLeft = delta;
+        while (ticksLeft != 0) {
+            const auto ticks = static_cast<uint16_t>(std::min<uint64_t>(ticksLeft, UINT16_MAX));
+            *next++ = cmidi2_ump_jr_timestamp_direct(ticks);
+            ticksLeft -= ticks;
+        }
+        lastTimestamp += delta;
+        auto* event = next;
+        next += eventWords;
+        wordsAvailable -= timestampWords + eventWords;
+        return event;
+    }
+};
+
+void writeTimingMetaEvent(UmpInputWriter& writer, const uint8_t* data, int size, uint64_t timestamp) {
+    if (size < 3 || (data[1] != CMIDI2_META_TEMPO && data[1] != CMIDI2_META_TIME_SIGNATURE))
+        return;
+
+    // These two meta events have short payloads. A longer encoding of their size can only
+    // have leading zero groups in the variable-length length field.
+    int payloadOffset = 2;
+    while (payloadOffset < std::min(size, 5) && data[payloadOffset] == 0x80)
+        ++payloadOffset;
+    if (payloadOffset == size)
+        return;
+    const auto payloadSize = data[payloadOffset++];
+    if (payloadSize > size - payloadOffset)
+        return;
+    const auto* payload = data + payloadOffset;
+
+    if (data[1] == CMIDI2_META_TEMPO && payloadSize == 3) {
+        const auto micros = (uint32_t{payload[0]} << 16) | (uint32_t{payload[1]} << 8) | payload[2];
+        if (micros == 0)
+            return;
+        if (auto* event = writer.reserve(flexDataWords, timestamp))
+            writeTempo(event, micros * 100);
+    } else if (data[1] == CMIDI2_META_TIME_SIGNATURE && payloadSize == 4) {
+        if (payload[0] == 0 || payload[1] >= 31)
+            return;
+        if (auto* event = writer.reserve(flexDataWords, timestamp))
+            writeMeter(event, static_cast<uint16_t>((payload[0] << 8) | payload[1]), payload[3]);
+    }
+}
+} // namespace
 
 void AndroidAudioPluginInstance::preProcessBuffers(AudioBuffer<float> &audioBuffer,
                                                         MidiBuffer &midiMessages) {
@@ -142,47 +227,111 @@ void AndroidAudioPluginInstance::preProcessBuffers(AudioBuffer<float> &audioBuff
         }
     }
 
-    if (aap_midi_in_port >= 0) { // it should be usually true as it supports all parameter changes.
-        auto mbh = (AAPMidiBufferHeader*) buffer->get_buffer(buffer, aap_midi_in_port);
+    if (aap_midi_in_port >= 0) {
+        const auto capacity = buffer->get_buffer_size(buffer, aap_midi_in_port);
+        auto* header = static_cast<AAPMidiBufferHeader*>(buffer->get_buffer(buffer, aap_midi_in_port));
+        if (!header || capacity < static_cast<int32_t>(sizeof(AAPMidiBufferHeader)))
+            return;
 
-        // Convert MidiBuffer into MIDI 2.0 UMP stream on the AAP port
-        MidiMessage msg{};
-        int pos{0};
-        const double oneTick = 1 / 31250.0; // sec
-        double secondsPerFrameJUCE = 1.0 / sample_rate; // sec
-        MidiBuffer::Iterator iter{midiMessages};
-        size_t dstIntIndex = mbh->length;
-        uint32_t *dstI = (uint32_t *) (void*) (mbh + 1);
+        const auto wordCapacity = (capacity - sizeof(AAPMidiBufferHeader)) / sizeof(uint32_t);
+        auto* words = reinterpret_cast<uint32_t*>(header + 1);
+        const auto existingWords = std::min(wordCapacity, header->length / sizeof(uint32_t));
+        size_t usedWords = 0;
+        uint64_t existingTimestamp = 0;
+        // Keep any input already supplied and stop at the last complete UMP.
+        while (usedWords < existingWords) {
+            auto* packet = words + usedWords;
+            const auto packetWords = cmidi2_ump_get_message_size_bytes(packet) / sizeof(uint32_t);
+            if (packetWords > existingWords - usedWords)
+                break;
+            if (cmidi2_ump_get_message_type(packet) == CMIDI2_MESSAGE_TYPE_UTILITY &&
+                cmidi2_ump_get_status_code(packet) == CMIDI2_UTILITY_STATUS_JR_TIMESTAMP)
+                existingTimestamp += cmidi2_ump_get_jr_timestamp_timestamp(packet);
+            usedWords += packetWords;
+        }
 
-        while (iter.getNextEvent(msg, pos)) {
-            // generate UMP Timestamps only when message has non-zero timestamp.
-            double timestamp = msg.getTimeStamp();
-            if (timestamp != 0) {
-                double timestampSeconds = timestamp * secondsPerFrameJUCE;
-                int32_t timestampTicks = (int32_t) (timestampSeconds / oneTick);
-                do {
-                    *(dstI + dstIntIndex) = cmidi2_ump_jr_timestamp_direct((uint32_t)(timestampTicks) % 62500); // 2 sec.
-                    timestampTicks -= 62500;
-                    dstIntIndex++;
-                } while (timestampTicks > 0);
+        uint32_t tempo = 0;
+        uint16_t meter = 0;
+        if (auto* playhead = getPlayHead()) {
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+            if (auto position = playhead->getPosition()) {
+                if (auto bpm = position->getBpm())
+                    tempo = encodeTempo(*bpm);
+                if (auto signature = position->getTimeSignature())
+                    meter = encodeMeter(signature->numerator, signature->denominator);
             }
-            // then generate UMP for the status byte
-            if (msg.isSysEx()) {
-                cmidi2_ump_sysex7_process(0, (void *) msg.getRawData(), handleSysex7, mbh);
-            } else if (msg.isMetaEvent()) {
-                // FIXME: we will transmit META events into some UMP which seems coming to the next UMP spec.
-                //  https://www.midi.org/midi-articles/details-about-midi-2-0-midi-ci-profiles-and-property-exchange
-            } else {
-                auto data = msg.getRawData();
-                *(dstI + dstIntIndex) = (uint32_t) cmidi2_ump_midi1_message(
-                        0, data[0], (uint8_t) msg.getChannel(), data[1], data[2]);
-                dstIntIndex++;
+#else
+            AudioPlayHead::CurrentPositionInfo position;
+            if (playhead->getCurrentPosition(position)) {
+                tempo = encodeTempo(position.bpm);
+                meter = encodeMeter(position.timeSigNumerator, position.timeSigDenominator);
+            }
+#endif
+        }
+
+        // Playhead information describes the start of the block, before timestamped MIDI events.
+        uint32_t playheadWords[2 * flexDataWords];
+        UmpInputWriter playheadWriter{playheadWords, wordCapacity - usedWords};
+        if (tempo == 0) {
+            sent_playhead_tempo = 0;
+        } else if (tempo != sent_playhead_tempo) {
+            if (auto* event = playheadWriter.reserve(flexDataWords, 0)) {
+                writeTempo(event, tempo);
+                sent_playhead_tempo = tempo;
             }
         }
-        mbh->length = dstIntIndex * sizeof(uint32_t);
-        mbh->time_options = 0;
-        for (int i = 0; i < 6; i++)
-            mbh->reserved[i] = 0;
+        if (meter == 0) {
+            sent_playhead_meter = 0;
+        } else if (meter != sent_playhead_meter) {
+            if (auto* event = playheadWriter.reserve(flexDataWords, 0)) {
+                writeMeter(event, meter, 8); // Eight thirty-second notes in a quarter note.
+                sent_playhead_meter = meter;
+            }
+        }
+        const auto playheadWordCount = playheadWriter.next - playheadWords;
+        if (playheadWordCount != 0) {
+            memmove(words + playheadWordCount, words, usedWords * sizeof(uint32_t));
+            memcpy(words, playheadWords, playheadWordCount * sizeof(uint32_t));
+            usedWords += playheadWordCount;
+        }
+
+        UmpInputWriter writer{words + usedWords, wordCapacity - usedWords, existingTimestamp};
+        MidiBuffer::Iterator iter{midiMessages};
+        const uint8_t* data = nullptr;
+        int size = 0;
+        int samplePosition = 0;
+        while (iter.getNextEvent(data, size, samplePosition)) {
+            if (size == 0)
+                continue;
+            const auto scaledPosition = static_cast<uint64_t>(std::max(0, samplePosition)) *
+                                        CMIDI2_JR_TIMESTAMP_TICKS_PER_SECOND;
+            // Round up to the next JR tick so sub-tick events do not move to frame zero.
+            const auto timestamp = sample_rate > 0 ? (scaledPosition + sample_rate - 1) / sample_rate : 0;
+            if (data[0] == 0xff && size > 1) {
+                writeTimingMetaEvent(writer, data, size, timestamp);
+            } else if (data[0] == 0xf0) {
+                if (size < 2 || data[size - 1] != 0xf7)
+                    continue;
+                const auto payloadSize = static_cast<size_t>(size - 2);
+                const auto packets = cmidi2_ump_sysex7_get_num_packets(payloadSize);
+                if (auto* event = writer.reserve(packets * 2, timestamp)) {
+                    for (size_t p = 0; p < packets; ++p) {
+                        auto packet = cmidi2_ump_sysex7_get_packet_of(0, payloadSize, data, static_cast<int32_t>(p));
+                        cmidi2_ump_write64(event + 2 * p, packet);
+                    }
+                }
+            } else if (auto* event = writer.reserve(1, timestamp)) {
+                const auto byte2 = size > 1 ? data[1] : 0;
+                const auto byte3 = size > 2 ? data[2] : 0;
+                *event = data[0] < 0xf0
+                        ? cmidi2_ump_midi1_message(0, data[0], data[0] & 0x0f, byte2, byte3)
+                        : cmidi2_ump_system_message(0, data[0], byte2, byte3);
+            }
+        }
+        header->length = static_cast<uint32_t>((writer.next - words) * sizeof(uint32_t));
+        header->time_options = 0;
+        for (auto& reserved : header->reserved)
+            reserved = 0;
     }
 
     // FIXME: RT unlock
@@ -223,8 +372,11 @@ void AndroidAudioPluginInstance::postProcessBuffers(AudioBuffer<float> &audioBuf
     }
 
     // clean up room for the next JUCE parameter changes cycle
-    if (aap_midi_in_port >= 0)
-        ((AAPMidiBufferHeader *) buffer->get_buffer(buffer, aap_midi_in_port))->length = 0;
+    if (aap_midi_in_port >= 0 &&
+        buffer->get_buffer_size(buffer, aap_midi_in_port) >= static_cast<int32_t>(sizeof(AAPMidiBufferHeader))) {
+        if (auto* header = static_cast<AAPMidiBufferHeader*>(buffer->get_buffer(buffer, aap_midi_in_port)))
+            header->length = 0;
+    }
 
     // FIXME: RT unlock
 }
@@ -468,6 +620,8 @@ void
 AndroidAudioPluginInstance::prepareToPlay(double sampleRate, int maximumExpectedSamplesPerBlock) {
     sample_rate = (int) sampleRate;
     block_size = maximumExpectedSamplesPerBlock;
+    sent_playhead_tempo = 0;
+    sent_playhead_meter = 0;
 
     native->prepare(maximumExpectedSamplesPerBlock, (int32_t) sampleRate);
     applyOfflineMode();
