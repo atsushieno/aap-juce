@@ -276,6 +276,7 @@ class PreparationTests(unittest.TestCase):
             "8.0.13": (1, 0, 1, 1, 1),
             "8.0.15": (1, 0, 1, 1, 1),
             "9.0.0": (1, 0, 1, 1, 1),
+            "9.0.7": (1, 0, 1, 1, 1),
         }
         names = ("JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO",
                  "JUCEAAP_AUDIO_PROCESSOR_CHANGE_DETAILS_UNAVAILABLE",
@@ -461,7 +462,7 @@ class PreparationTests(unittest.TestCase):
 
     def test_catalog_choices_and_unknown_versions(self):
         for version in ("6.0.5", "7.0.9", "7.0.10", "7.0.11", "7.0.12",
-                        "8.0.9", "8.0.10", "8.0.12", "8.0.15", "9.0.0"):
+                        "8.0.9", "8.0.10", "8.0.12", "8.0.15", "9.0.0", "9.0.7"):
             for mode in ("PLUGIN", "HOST"):
                 result = self.run_script(self.script(
                     f'aap_juce_get_juce_patches(p VERSION {version} MODE {mode})\n'

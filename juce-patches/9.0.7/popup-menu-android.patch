@@ -1,0 +1,30 @@
+diff --git a/modules/juce_gui_basics/menus/juce_PopupMenu.cpp b/modules/juce_gui_basics/menus/juce_PopupMenu.cpp
+index ac1ed03..4ddbc67 100644
+--- a/modules/juce_gui_basics/menus/juce_PopupMenu.cpp
++++ b/modules/juce_gui_basics/menus/juce_PopupMenu.cpp
+@@ -422,10 +422,21 @@ struct MenuWindow final : public Component, private AsyncUpdater
+                 return false;
+             });
+ 
+-            addToDesktop (DesktopWindowOptions().withStyleFlags (ComponentPeer::windowIsTemporary
+-                                                                 | ComponentPeer::windowIgnoresKeyPresses
+-                                                                 | lf.getMenuWindowFlags())
+-                                                .withAssociatedComponent (openedFrom));
++            auto desktopWindowOptions = DesktopWindowOptions().withStyleFlags (ComponentPeer::windowIsTemporary
++                                                                               | ComponentPeer::windowIgnoresKeyPresses
++                                                                               | lf.getMenuWindowFlags())
++                                                              .withAssociatedComponent (openedFrom);
++
++           #if JUCE_ANDROID
++            // AAP: attach the menu to the view of the window it is opened from. A plugin editor
++            // is embedded in a host from another process, where there is no Activity to create a
++            // top-level window with.
++            if (openedFrom != nullptr)
++                if (auto* peer = openedFrom->getTopLevelComponent()->getPeer())
++                    desktopWindowOptions = desktopWindowOptions.withParentAndroidViewGroup (peer->getNativeHandle());
++           #endif
++
++            addToDesktop (desktopWindowOptions);
+ 
+             if (auto* peer = getPeer())
+                 peer->setWindowsCanUseMultiTouch (windowsMultiTouchFlag);
