@@ -1,0 +1,15 @@
+diff --git a/modules/juce_core/native/juce_Network_android.cpp b/modules/juce_core/native/juce_Network_android.cpp
+index c0baa4f..0176483 100644
+--- a/modules/juce_core/native/juce_Network_android.cpp
++++ b/modules/juce_core/native/juce_Network_android.cpp
+@@ -535,7 +535,9 @@ public:
+         if (numBytes == -1)
+             eofStreamReached = true;
+ 
+-        return numBytes;
++        // AAP: InputStream::read() returns 0 at the end of the stream; the Java -1 made
++        // InputStream::read (void*, size_t) discard the bytes it had already read.
++        return jmax (0, numBytes);
+     }
+ 
+     //==============================================================================

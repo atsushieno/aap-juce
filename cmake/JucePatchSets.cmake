@@ -136,6 +136,17 @@ function(aap_juce_get_juce_patches out_var)
             set(popup "juce-patches/9.0.7/popup-menu-android.patch")
         endif()
         list(APPEND fixes jni detach desktop activity)
+        # Android's WebInputStream writes the request body only for parameters moved into it,
+        # so a withPOSTData() body is dropped while its Content-length is still sent, and the
+        # request fails before it is sent. Earlier versions have the same code; not enabled yet.
+        if(arg_VERSION STREQUAL "9.0.7")
+            set(post-data "juce-patches/9.0.7/android-post-data-body.patch")
+            list(APPEND fixes post-data)
+            # Android's WebInputStream returns Java's -1 at the end of the stream instead of 0,
+            # so JUCE 9's InputStream::read (void*, size_t) drops the last partial block.
+            set(read-eof "juce-patches/9.0.7/android-read-eof.patch")
+            list(APPEND fixes read-eof)
+        endif()
         if(peer)
             list(APPEND fixes peer)
         endif()

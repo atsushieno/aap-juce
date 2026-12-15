@@ -1,0 +1,13 @@
+diff --git a/modules/juce_core/native/juce_Network_android.cpp b/modules/juce_core/native/juce_Network_android.cpp
+index c0baa4f..d3a4c6a 100644
+--- a/modules/juce_core/native/juce_Network_android.cpp
++++ b/modules/juce_core/native/juce_Network_android.cpp
+@@ -414,7 +414,7 @@ public:
+                     stream = GlobalRef (LocalRef<jobject> (env->CallStaticObjectMethod (HTTPStream,
+                                                                                         HTTPStream.createHTTPStream,
+                                                                                         javaString (address).get(),
+-                                                                                        (jboolean) addParametersToRequestBody,
++                                                                                        (jboolean) hasBodyDataToSend, // AAP: write the body for withPOSTData() too, not only for parameters in the body
+                                                                                         postDataArray,
+                                                                                         javaString (headers).get(),
+                                                                                         (jint) timeOutMs,
