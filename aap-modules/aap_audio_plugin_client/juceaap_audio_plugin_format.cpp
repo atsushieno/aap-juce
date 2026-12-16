@@ -90,20 +90,6 @@ static void fillPluginDescriptionFromNativeCommon(PluginDescription &description
     description.hasSharedContainer = false; //src.hasSharedContainer();
 }
 
-static void fillPluginDescriptionFromNativeDescription(PluginDescription &description,
-                                            const aap::PluginInformation &src) {
-    fillPluginDescriptionFromNativeCommon(description, src);
-
-    for (int i = 0; i < src.getNumDeclaredPorts(); i++) {
-        auto port = src.getDeclaredPort(i);
-        auto dir = port->getPortDirection();
-        if (dir == AAP_PORT_DIRECTION_INPUT)
-            description.numInputChannels++;
-        else if (dir == AAP_PORT_DIRECTION_OUTPUT)
-            description.numOutputChannels++;
-    }
-}
-
 static void fillPluginDescriptionFromNativeInstance(PluginDescription &description, aap::PluginInstance *native) {
     const auto src = *native->getPluginInformation();
     fillPluginDescriptionFromNativeCommon(description, src);
@@ -914,7 +900,8 @@ AndroidAudioPluginFormat::AndroidAudioPluginFormat() {
     for (int i = 0; i < list.getNumPluginInformation(); i++) {
         auto d = list.getPluginInformation(i);
         auto dst = new PluginDescription();
-        fillPluginDescriptionFromNativeDescription(*dst, *d);
+        // Channel counts are known only from an instance's buses (see fillInPluginDescription()).
+        fillPluginDescriptionFromNativeCommon(*dst, *d);
         cached_descs.set(d, dst);
     }
 #else

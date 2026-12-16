@@ -65,7 +65,7 @@ for source in PluginInstance PluginInstance.Local PluginInstance.Remote buffer-l
     [ -f "$object" ] || "${CXX:-clang++}" $core_flags -c "$hosting/$source.cpp" -o "$object"
     core_objects="$core_objects $object"
 done
-for source in aapxs-runtime standard-extensions parameters-aapxs presets-aapxs state-aapxs midi-aapxs urid-aapxs gui-aapxs buses-aapxs offline-rendering-aapxs tail-aapxs latency-aapxs typed-aapxs; do
+for source in aapxs-runtime standard-extensions parameters-aapxs presets-aapxs state-aapxs midi-aapxs urid-aapxs gui-aapxs buses-aapxs offline-rendering-aapxs tail-aapxs latency-aapxs logging-aapxs typed-aapxs; do
     object=$build/core-$source.o
     [ -f "$object" ] || "${CXX:-clang++}" $core_flags -c "$aapxs/$source.cpp" -o "$object"
     core_objects="$core_objects $object"
