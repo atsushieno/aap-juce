@@ -1,0 +1,42 @@
+name: fetch Maven publication
+description: >
+  Downloads the Maven publication artifact that another repository's CI built
+  from an exact commit, and unpacks it into Maven Local. Reports found=false
+  (instead of failing) when there is none, so that the caller can build it.
+
+inputs:
+  repository:
+    description: The producing repository, e.g. atsushieno/aap-core
+    required: true
+  commit:
+    description: The full commit hash the publication must have been built from
+    required: true
+  artifact:
+    description: The artifact name, e.g. aap-core-maven-local
+    required: true
+  destination:
+    description: Where to unpack the artifact (a Maven repository root)
+    required: false
+    default: ~/.m2/repository
+  github-token:
+    description: Token used to query and download artifacts
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  found:
+    description: "'true' if the publication was downloaded"
+    value: ${{ steps.fetch.outputs.found }}
+  run-id:
+    description: The workflow run the publication came from
+    value: ${{ steps.fetch.outputs.run-id }}
+
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        bash "${{ github.action_path }}/fetch.sh" "${{ inputs.repository }}" "${{ inputs.commit }}" "${{ inputs.artifact }}" "${{ inputs.destination }}"

@@ -97,7 +97,12 @@ $(PROJUCER_BIN_DARWIN):
 	fi
 
 .PHONY:
+# Set AAP_CORE_PREBUILT (e.g. in CI, where aap-core comes from a cache or from
+# aap-core's CI artifact) to use aap-core already in Maven Local as is.
 build-aap:
+ifneq ('$(AAP_CORE_PREBUILT)', '')
+	@echo "AAP_CORE_PREBUILT is set: using aap-core from Maven Local without building it."
+else
 	if [ ! -f $(AAP_DIR)/local.properties ] ; then \
 		if [ "`uname`" = "Darwin" ] ; then \
 			echo "sdk.dir=$(HOME)/Library/Android/sdk" > $(AAP_DIR)/local.properties ; \
@@ -106,6 +111,7 @@ build-aap:
 		fi ; \
 	fi
 	cd $(AAP_DIR) && ./gradlew publishToMavenLocal
+endif
 
 .PHONY:
 dist:

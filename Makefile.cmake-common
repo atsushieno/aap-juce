@@ -101,7 +101,12 @@ $(APP_SRC_DIR)/.stamp-app:
 	touch $(APP_SRC_DIR)/.stamp-app ; \
 	fi
 
+# Set AAP_CORE_PREBUILT (e.g. in CI, where aap-core comes from a cache or from
+# aap-core's CI artifact) to use aap-core already in Maven Local as is.
 build-aap-core:
+ifneq ('$(AAP_CORE_PREBUILT)', '')
+	@echo "AAP_CORE_PREBUILT is set: using aap-core from Maven Local without building it."
+else
 	if [ ! -f $(AAP_DIR)/local.properties ] ; then \
 		if [ "`uname`" = "Darwin" ] ; then \
 			echo "sdk.dir=$(HOME)/Library/Android/sdk" > $(AAP_DIR)/local.properties ; \
@@ -110,6 +115,7 @@ build-aap-core:
 		fi ; \
 	fi
 	cd $(AAP_DIR) && ./gradlew publishToMavenLocal
+endif
 
 build-app-cmake:
 	if [ ! -f local.properties ] ; then \

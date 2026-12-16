@@ -60,12 +60,47 @@ jobs:
                  libxext6 zlib1g  make g++ mesa-common-dev libasound2-dev \
                  libjack-jackd2-dev ladspa-sdk doxygen \
                  graphviz cmake ninja-build ${HOST_TOOLS}
+    - name: resolve aap-core revision
+      id: aap-core
+      run: echo "rev=$(git rev-parse HEAD:external/aap-core)" >> "$GITHUB_OUTPUT"
+    - name: restore aap-core Maven Local cache
+      id: aap-core-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.m2/repository/org/androidaudioplugin
+        key: aap-core-m2-${{ runner.os }}-${{ steps.aap-core.outputs.rev }}
+    - name: download aap-core build from aap-core CI
+      id: aap-core-download
+      # Loaded from the app's own aap-juce checkout, so that it matches the aap-juce the app
+      # pins. Older aap-juce pins lack the action and fall back to the cache or a build.
+      if: steps.aap-core-cache.outputs.cache-hit != 'true' && hashFiles('external/aap-juce/.github/actions/fetch-maven-publication/action.yml') != ''
+      uses: ./external/aap-juce/.github/actions/fetch-maven-publication
+      with:
+        repository: atsushieno/aap-core
+        commit: ${{ steps.aap-core.outputs.rev }}
+        artifact: aap-core-maven-local
+    - name: build aap-core
+      if: steps.aap-core-cache.outputs.cache-hit != 'true' && steps.aap-core-download.outputs.found != 'true'
+      run: ./gradlew publishToMavenLocal
+      working-directory: external/aap-core
+    - name: save aap-core Maven Local cache
+      if: steps.aap-core-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.m2/repository/org/androidaudioplugin
+        key: aap-core-m2-${{ runner.os }}-${{ steps.aap-core.outputs.rev }}
+    - name: record aap-core revision
+      run: |
+        mkdir -p build
+        echo "aap-core: ${{ steps.aap-core.outputs.rev }} (source: ${{ steps.aap-core-cache.outputs.cache-hit == 'true' && 'cache' || steps.aap-core-download.outputs.found == 'true' && format('aap-core CI run {0}', steps.aap-core-download.outputs.run-id) || 'built' }})" | tee build/aap-core-revision.txt >> "$GITHUB_STEP_SUMMARY"
     - name: build
+      # aap-core is already in Maven Local (see the steps above).
+      env:
+        AAP_CORE_PREBUILT: '1'
       run: &build_dist |
         if [ -f Makefile ]; then
           make build dist
         else
-          ./gradlew -p external/aap-core publishToMavenLocal
           # ports that read soundpacks carry soundpack-provider-for-android as a submodule
           if [ -f external/soundpack-provider-for-android/settings.gradle.kts ]; then
             (cd external/soundpack-provider-for-android && ./gradlew publishToMavenLocal)
@@ -185,7 +220,43 @@ jobs:
     - name: install deps
       run: |
         brew install doxygen pkg-config coreutils ninja graphviz ${HOST_TOOLS}
+    - name: resolve aap-core revision
+      id: aap-core
+      run: echo "rev=$(git rev-parse HEAD:external/aap-core)" >> "$GITHUB_OUTPUT"
+    - name: restore aap-core Maven Local cache
+      id: aap-core-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.m2/repository/org/androidaudioplugin
+        key: aap-core-m2-${{ runner.os }}-${{ steps.aap-core.outputs.rev }}
+    - name: download aap-core build from aap-core CI
+      id: aap-core-download
+      # Loaded from the app's own aap-juce checkout, so that it matches the aap-juce the app
+      # pins. Older aap-juce pins lack the action and fall back to the cache or a build.
+      if: steps.aap-core-cache.outputs.cache-hit != 'true' && hashFiles('external/aap-juce/.github/actions/fetch-maven-publication/action.yml') != ''
+      uses: ./external/aap-juce/.github/actions/fetch-maven-publication
+      with:
+        repository: atsushieno/aap-core
+        commit: ${{ steps.aap-core.outputs.rev }}
+        artifact: aap-core-maven-local
+    - name: build aap-core
+      if: steps.aap-core-cache.outputs.cache-hit != 'true' && steps.aap-core-download.outputs.found != 'true'
+      run: ./gradlew publishToMavenLocal
+      working-directory: external/aap-core
+    - name: save aap-core Maven Local cache
+      if: steps.aap-core-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.m2/repository/org/androidaudioplugin
+        key: aap-core-m2-${{ runner.os }}-${{ steps.aap-core.outputs.rev }}
+    - name: record aap-core revision
+      run: |
+        mkdir -p build
+        echo "aap-core: ${{ steps.aap-core.outputs.rev }} (source: ${{ steps.aap-core-cache.outputs.cache-hit == 'true' && 'cache' || steps.aap-core-download.outputs.found == 'true' && format('aap-core CI run {0}', steps.aap-core-download.outputs.run-id) || 'built' }})" | tee build/aap-core-revision.txt >> "$GITHUB_STEP_SUMMARY"
     - name: build
+      # aap-core is already in Maven Local (see the steps above).
+      env:
+        AAP_CORE_PREBUILT: '1'
       run: *build_dist
     - name: Prepare app bundles for signing
       run: |
@@ -212,8 +283,9 @@ jobs:
         path: |
           dist/*-debug.apk
           dist/*.aab
+          build/aap-core-revision.txt
     - name: Create Release
       uses: ncipollo/release-action@v1
       if: startsWith(github.ref, 'refs/tags/')
       with:
-        artifacts: dist/*-debug.apk,dist/*.aab
+        artifacts: dist/*-debug.apk,dist/*.aab,build/aap-core-revision.txt
