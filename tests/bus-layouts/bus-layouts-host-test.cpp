@@ -1,6 +1,8 @@
+#include <CoreFoundation/CoreFoundation.h>
 // Runs the actual AndroidAudioPluginInstance the way a JUCE host does, and checks which speaker each AAP channel is for.
 #include <cstdio>
 #include <functional>
+#include <list>
 #include <memory>
 #include "aap_audio_plugin_client/juceaap_audio_plugin_format.h"
 #include "aap/core/aapxs/buses-aapxs.h"
@@ -23,7 +25,14 @@ bool aap::AbstractPluginBuffer::initialize(int32_t ports, int32_t frames) {
 }
 int32_t aap::ClientPluginSharedMemoryStore::allocateClientBuffer(size_t, size_t, PluginInstance&, size_t) { std::abort(); }
 int32_t aap::ServicePluginSharedMemoryStore::allocateServiceBuffer(std::vector<int32_t>&, size_t, PluginInstance&, size_t) { std::abort(); }
-int32_t aap::ClientPluginSharedMemoryStore::allocateClientBufferPool(const aap_buffer_layout_t&, PluginInstance&) { std::abort(); }
+int32_t aap::ClientPluginSharedMemoryStore::allocateClientBufferPool(const aap_buffer_layout_t& layout, PluginInstance& instance) {
+    auto newPool = std::make_unique<BufferPool>();
+    newPool->size = layout.pool_size;
+    newPool->mapping = mmap(nullptr, layout.pool_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    auto buffer = createPoolBuffer(layout, newPool->mapping, instance);
+    installBufferPool(std::move(newPool), std::move(buffer));
+    return PLUGIN_MEMORY_ALLOCATOR_SUCCESS;
+}
 std::string aap::ServicePluginSharedMemoryStore::completeServicePoolInitialization(const aap_buffer_layout_t&, int32_t, PluginInstance&) { std::abort(); }
 
 namespace {
@@ -164,6 +173,162 @@ void sameChannelCount() {
         check(instance.getChannelLayoutOfBus(false, 0) == Set::discreteChannels(8), std::string{tag} + ": a tag that does not match the count is discrete");
     }
 }
+
+struct FakeService {
+    enum { MAIN_IN, SIDECHAIN_IN, MAIN_OUT, AUX_OUT, NUM_AUDIO_BUSES };
+    aap_buses_layout_snapshot_t layout{};
+    std::vector<uint8_t> memory;
+    std::vector<int32_t> requests;
+    bool refuse{false};
+    float sidechainSeen{0};
+
+    FakeService() {
+        layout.generation = 1;
+        layout.flags = AAP_BUSES_LAYOUT_PLUGIN_PROVIDED;
+        for (int i = 0; i < NUM_AUDIO_BUSES + 2; i++) {
+            auto& bus = layout.buses[layout.count++];
+            bool audio = i < NUM_AUDIO_BUSES;
+            bus.kind = audio ? AAP_BUS_KIND_AUDIO : AAP_BUS_KIND_EVENT;
+            bus.direction = i < MAIN_OUT || i == NUM_AUDIO_BUSES ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
+            bus.id = audio ? (uint32_t) i : i == NUM_AUDIO_BUSES ? AAP_BUS_ID_MAIN_EVENT_INPUT : AAP_BUS_ID_MAIN_EVENT_OUTPUT;
+            bus.enabled = i != SIDECHAIN_IN;
+            bus.flags = i == SIDECHAIN_IN || i == AUX_OUT ? AAP_BUS_FLAG_OPTIONAL : 0;
+            if (audio) { strcpy(bus.layout, "stereo"); bus.channel_count = 2; }
+            strcpy(bus.name, "Bus");
+        }
+    }
+    void handle(int32_t opcode) {
+        int32_t accepted = 1;
+        if (opcode == OPCODE_BUSES_GET_LAYOUT) {
+            memcpy(memory.data(), &layout, sizeof(layout));
+            return;
+        }
+        if (opcode == OPCODE_BUSES_SET_BUS_ENABLED) {
+            aap_bus_enabled_request_t request;
+            memcpy(&request, memory.data(), sizeof(request));
+            accepted = !refuse;
+            if (accepted) { layout.buses[request.id].enabled = request.enabled; layout.generation++; }
+        } else if (opcode == OPCODE_BUSES_APPLY_LAYOUT) {
+            aap_bus_layout_request_t request;
+            memcpy(&request, memory.data(), sizeof(request));
+            for (int32_t i = 0; i < request.count; i++) {
+                auto& bus = layout.buses[request.buses[i].id];
+                strcpy(bus.layout, request.buses[i].layout);
+                bus.channel_count = request.buses[i].channel_count;
+            }
+            layout.generation++;
+        }
+        if (opcode != OPCODE_BUSES_COMMIT_BUFFER_LAYOUT) requests.emplace_back(opcode);
+        memcpy(memory.data(), &accepted, sizeof(accepted));
+    }
+} *service;
+
+struct TestRemote : RemotePluginInstance {
+    TestRemote(const PluginInformation* info)
+        : RemotePluginInstance(nullptr, xs::AAPXSDefinitionRegistry::getStandardExtensions(), info, &fakeFactory, 8192) {
+        check(setupAAPXSInstances([this](const char* uri, AAPXSSerializationContext* serialization) {
+            auto& block = strcmp(uri, AAP_BUSES_EXTENSION_URI) ? others.emplace_back() : service->memory;
+            block.resize(serialization->data_capacity);
+            serialization->data = block.data();
+            return true;
+        }), "AAPXS setup");
+        setIpcExtensionMessageSender([](void*, const char* uri, int32_t, int32_t, int32_t, int32_t opcode,
+                                        aapxs_completion_callback callback, void* callbackData, aapxs_error_callback) {
+            if (!strcmp(uri, AAP_BUSES_EXTENSION_URI)) service->handle(opcode);
+            if (callback) callback(callbackData, &fakePlugin);
+            return true;
+        });
+        setInstanceId(1);
+        completeInstantiation();
+        configurePorts();
+    }
+    std::list<std::vector<uint8_t>> others;
+};
+
+void enabledBuses() {
+    using Set = juce::AudioChannelSet;
+    FakeService fake;
+    service = &fake;
+    fakePlugin.prepare = [](AndroidAudioPlugin*, int32_t, aap_buffer_t*) {};
+    fakePlugin.process = [](AndroidAudioPlugin*, aap_buffer_t* buffer, int32_t frames, int64_t) {
+        auto channels = buffer->get_audio_channels(buffer, AAP_PORT_DIRECTION_INPUT, 1);
+        service->sidechainSeen = channels ? channels[0][0] : 0;
+        for (int32_t b = 0; b < 2; b++)
+            for (int32_t ch = 0; ch < buffer->get_audio_channel_count(buffer, AAP_PORT_DIRECTION_OUTPUT, b); ch++)
+                std::fill_n(buffer->get_audio_channels(buffer, AAP_PORT_DIRECTION_OUTPUT, b)[ch], frames, b == 0 ? 1.0f : 2.0f);
+    };
+    auto info = makeInfo();
+    info.addExtension(PluginExtensionInformation{false, AAP_BUSES_EXTENSION_URI});
+    TestRemote native(&info);
+    check(native.isBusMode() && native.getNumBuses(AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_INPUT) == 2, "bus mode");
+    juceaap::AndroidAudioPluginInstance instance(&native);
+    auto side = instance.getBus(true, 1), aux = instance.getBus(false, 1);
+    auto process = [&] {
+        juce::AudioBuffer<float> buffer{juce::jmax(instance.getTotalNumInputChannels(), instance.getTotalNumOutputChannels()), FRAMES};
+        for (int ch = 0; ch < buffer.getNumChannels(); ch++)
+            std::fill_n(buffer.getWritePointer(ch), FRAMES, ch < 2 ? 5.0f : 7.0f);
+        juce::MidiBuffer midi;
+        instance.processBlock(buffer, midi);
+        check(buffer.getSample(0, 0) == 1, "main output");
+        return buffer;
+    };
+    auto enabledInPlugin = [&](int bus) { return fake.layout.buses[bus].enabled; };
+
+    check(!side->isEnabled() && !side->isEnabledByDefault() && side->getDefaultLayout() == Set::stereo() && aux->isEnabled(),
+          "a disabled AAP bus is a disabled JUCE bus with its layout");
+    instance.prepareToPlay(48000, FRAMES);
+    check(fake.requests.empty(), "nothing to change");
+    process();
+    check(fake.sidechainSeen == 0, "no sidechain");
+
+    check(side->enable() && side->isEnabled() && side->getCurrentLayout() == Set::stereo(), "Bus::enable() enables the JUCE bus");
+    process();
+    instance.prepareToPlay(48000, FRAMES);
+    check(enabledInPlugin(FakeService::SIDECHAIN_IN) && fake.requests == std::vector<int32_t>{OPCODE_BUSES_SET_BUS_ENABLED}, "then the plugin follows");
+    process();
+    check(fake.sidechainSeen == 7, "the plugin gets the sidechain");
+
+    instance.releaseResources();
+    check(side->enable(false) && aux->enable(false), "disable both");
+    instance.prepareToPlay(48000, FRAMES);
+    check(!enabledInPlugin(FakeService::SIDECHAIN_IN) && !enabledInPlugin(FakeService::AUX_OUT), "the plugin follows");
+    process();
+
+    fake.refuse = true;
+    instance.releaseResources();
+    check(instance.enableAllBuses() && side->isEnabled() && aux->isEnabled(), "enable all");
+    instance.prepareToPlay(48000, FRAMES);
+    check(!enabledInPlugin(FakeService::AUX_OUT), "the plugin refuses");
+    check(process().getSample(2, 0) == 0, "the output of a refused bus is silent");
+    fake.refuse = false;
+    instance.releaseResources();
+    instance.prepareToPlay(48000, FRAMES);
+    check(process().getSample(2, 0) == 2, "the aux output");
+
+    instance.releaseResources();
+    fake.requests.clear();
+    auto layouts = instance.getBusesLayout();
+    layouts.getChannelSet(true, 0) = layouts.getChannelSet(false, 0) = Set::create5point1();
+    layouts.getChannelSet(true, 1) = Set::disabled();
+    check(instance.setBusesLayout(layouts), "layout change");
+    instance.prepareToPlay(48000, FRAMES);
+    check(fake.requests == std::vector<int32_t>{OPCODE_BUSES_APPLY_LAYOUT, OPCODE_BUSES_SET_BUS_ENABLED}, "one layout and one bus request");
+    check(!strcmp(fake.layout.buses[FakeService::MAIN_IN].layout, "5.1") && !strcmp(fake.layout.buses[FakeService::SIDECHAIN_IN].layout, "stereo") &&
+          !enabledInPlugin(FakeService::SIDECHAIN_IN), "the disabled bus keeps its layout");
+    process();
+
+    fake.layout.buses[FakeService::AUX_OUT].enabled = false;
+    strcpy(fake.layout.buses[FakeService::AUX_OUT].layout, "mono");
+    fake.layout.buses[FakeService::AUX_OUT].channel_count = 1;
+    fake.layout.generation++;
+    fake.requests.clear();
+    native.dispatchBusesChanged(AAP_BUSES_CHANGED_LAYOUT);
+    for (int i = 0; i < 10; i++)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    check(!aux->isEnabled() && aux->getLastEnabledLayout() == Set::mono(), "JUCE follows the plugin");
+    check(fake.requests.empty() && native.getInstanceState() == PLUGIN_INSTANTIATION_STATE_ACTIVE, "without asking it to change back");
+    process();
+}
 }
 
 int main() {
@@ -171,10 +336,11 @@ int main() {
     try {
         speakers();
         sameChannelCount();
+        enabledBuses();
     } catch (const std::exception& e) {
         fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
     }
-    puts("PASS: the JUCE host sees each AAP layout, and maps each channel to its speaker");
+    puts("PASS: the JUCE host sees each AAP layout, and maps each channel to its speaker, and enables buses");
     return 0;
 }

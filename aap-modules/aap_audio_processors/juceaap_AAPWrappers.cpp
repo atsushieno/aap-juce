@@ -591,7 +591,7 @@ public:
         info.direction = isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
         info.role = index == 0 ? AAP_BUS_ROLE_MAIN : AAP_BUS_ROLE_AUX;
         strncpy(info.name, bus->getName().toRawUTF8(), AAP_MAX_BUS_NAME_CHARS - 1);
-        auto layout = bus->isEnabled() ? bus->getCurrentLayout() : bus->getDefaultLayout();
+        auto layout = bus->isEnabled() ? bus->getCurrentLayout() : bus->getLastEnabledLayout();
         info.channel_count = layout.size();
         strncpy(info.layout, juceaap::toAAPBusLayout(layout).c_str(), AAP_MAX_BUS_LAYOUT_CHARS - 1);
         if (index > 0)
@@ -600,25 +600,61 @@ public:
         return info;
     }
 
-    // Applies the requested layout, if the JUCE processor supports it. The host prepares it again.
-    bool applyAudioBusLayout(const aap_bus_layout_request_t& request) {
-        auto layout = juce_processor->getBusesLayout();
-        for (int32_t i = 0; i < request.count; i++) {
-            auto& bus = request.buses[i];
-            bool isInput = bus.id < 0x100;
-            auto index = (int) (bus.id & 0xFF);
-            auto& sets = isInput ? layout.inputBuses : layout.outputBuses;
-            if (index >= sets.size())
-                return false;
-            sets.getReference(index) = bus.enabled ? juceaap::fromAAPBusLayout(bus.layout, bus.channel_count)
-                                                   : juce::AudioChannelSet::disabled();
-            if (bus.enabled && sets[index].size() != bus.channel_count)
-                return false;
-        }
-        if (!juce_processor->checkBusesLayoutSupported(layout))
+    juce::AudioProcessor::Bus* findAudioBus(uint32_t id) {
+        return id < 0x100 ? juce_processor->getBus(true, (int) id) : id < 0x200 ? juce_processor->getBus(false, (int) id - 0x100) : nullptr;
+    }
+
+    static juce::AudioChannelSet& getLayoutOfBus(juce::AudioProcessor::BusesLayout& layouts, juce::AudioProcessor::Bus* bus) {
+        return layouts.getChannelSet(bus->isInput(), bus->getBusIndex());
+    }
+
+    bool setAudioBusEnabled(uint32_t id, bool enabled) {
+        auto bus = findAudioBus(id);
+        if (!bus)
+            return false;
+        auto layouts = juce_processor->getBusesLayout();
+        getLayoutOfBus(layouts, bus) = enabled ? bus->getLastEnabledLayout() : juce::AudioChannelSet::disabled();
+        if (!juce_processor->checkBusesLayoutSupported(layouts))
             return false;
         juce_processor->releaseResources();
-        return juce_processor->setBusesLayout(layout);
+        return juce_processor->setBusesLayout(layouts);
+    }
+
+    // Applies the requested layout, if the JUCE processor supports it. The host prepares it again.
+    bool applyAudioBusLayout(const aap_bus_layout_request_t& request) {
+        const auto current = juce_processor->getBusesLayout();
+        auto layouts = current, allEnabled = current;
+        std::vector<std::pair<juce::AudioProcessor::Bus*, juce::AudioChannelSet>> disabledBuses{};
+        for (int32_t i = 0; i < request.count; i++) {
+            auto& entry = request.buses[i];
+            auto bus = findAudioBus(entry.id);
+            auto set = juceaap::fromAAPBusLayout(entry.layout, entry.channel_count);
+            if (!bus || set.isDisabled() || set.size() != entry.channel_count)
+                return false;
+            getLayoutOfBus(allEnabled, bus) = set;
+            if (bus->isEnabled())
+                getLayoutOfBus(layouts, bus) = set;
+            else
+                disabledBuses.emplace_back(bus, set);
+        }
+        if (!juce_processor->checkBusesLayoutSupported(layouts) || !juce_processor->checkBusesLayoutSupported(allEnabled))
+            return false;
+        juce_processor->releaseResources();
+        if (!juce_processor->setBusesLayout(layouts))
+            return false;
+        for (size_t i = 0; i < disabledBuses.size(); i++) {
+            auto& [bus, set] = disabledBuses[i];
+            auto previous = bus->getLastEnabledLayout();
+            if (bus->setCurrentLayoutWithoutEnabling(set)) {
+                set = previous;
+                continue;
+            }
+            juce_processor->setBusesLayout(current);
+            while (i-- > 0)
+                disabledBuses[i].first->setCurrentLayoutWithoutEnabling(disabledBuses[i].second);
+            return false;
+        }
+        return true;
     }
 
     void prepare(int32_t sampleRate, aap_buffer_t *buffer) {
@@ -1599,9 +1635,15 @@ bool juceaap_apply_bus_layout(aap_buses_extension_t* ext, AndroidAudioPlugin* pl
     return wrapper->applyAudioBusLayout(*request);
 }
 
+bool juceaap_set_bus_enabled(aap_buses_extension_t* ext, AndroidAudioPlugin* plugin, uint32_t busId, bool enabled) {
+    auto wrapper = (JuceAAPWrapper*) plugin->plugin_specific;
+    return wrapper->setAudioBusEnabled(busId, enabled);
+}
+
 aap_buses_extension_t buses_ext{nullptr,
                                 juceaap_get_bus_count,
                                 juceaap_get_bus,
+                                juceaap_set_bus_enabled,
                                 juceaap_apply_bus_layout};
 
 aap_offline_rendering_result_t juceaap_set_offline_mode(aap_offline_rendering_extension_t* ext, AndroidAudioPlugin* plugin,

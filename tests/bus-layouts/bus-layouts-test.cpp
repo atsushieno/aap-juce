@@ -26,7 +26,9 @@ class Probe : public juce::AudioProcessor {
 public:
     Probe() : AudioProcessor(BusesProperties().withInput("In", juce::AudioChannelSet::stereo())
             .withInput("Sidechain", juce::AudioChannelSet::stereo()).withOutput("Out", juce::AudioChannelSet::stereo())) {}
-    bool isBusesLayoutSupported(const BusesLayout& l) const override { return l.getMainInputChannelSet() == l.getMainOutputChannelSet(); }
+    bool isBusesLayoutSupported(const BusesLayout& l) const override {
+        return l.getMainInputChannelSet() == l.getMainOutputChannelSet() && l.getNumChannels(true, 1) <= 2;
+    }
     const juce::String getName() const override { return "Probe"; }
     void prepareToPlay(double, int) override {}
     void releaseResources() override {}
@@ -99,7 +101,6 @@ void run(AndroidAudioPlugin* plugin, const ExpectedLayout& expected) {
         for (int i = 0, n = ext->get_bus_count(ext, plugin, AAP_BUS_KIND_AUDIO, direction); i < n; i++) {
             auto& bus = request.buses[request.count++];
             bus.id = ext->get_bus(ext, plugin, AAP_BUS_KIND_AUDIO, direction, i).id;
-            bus.enabled = true;
             bus.channel_count = i == 0 ? channels : 2;
             strcpy(bus.layout, i == 0 ? expected.tag : "stereo");
         }
@@ -125,6 +126,43 @@ void run(AndroidAudioPlugin* plugin, const ExpectedLayout& expected) {
             check(sample == -(float) expected.order[ch], name + ": output channel " + std::to_string(ch));
     plugin->deactivate(plugin);
 }
+
+void enabledBuses(AndroidAudioPlugin* plugin) {
+    auto ext = (aap_buses_extension_t*) plugin->get_extension(plugin, AAP_BUSES_EXTENSION_URI);
+    auto bus = [&](bool isInput, int index) {
+        return ext->get_bus(ext, plugin, AAP_BUS_KIND_AUDIO, isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT, index);
+    };
+    auto apply = [&](std::vector<std::pair<uint32_t, const char*>> layouts) {
+        aap_bus_layout_request_t request{};
+        for (auto& [id, tag] : layouts) {
+            auto& entry = request.buses[request.count++];
+            entry.id = id;
+            strcpy(entry.layout, tag);
+            entry.channel_count = !strcmp(tag, "mono") ? 1 : !strcmp(tag, "stereo") ? 2 : 6;
+        }
+        return ext->apply_layout(ext, plugin, &request);
+    };
+    auto in = bus(true, 0).id, out = bus(false, 0).id, side = bus(true, 1).id;
+    check(apply({{in, "stereo"}, {out, "stereo"}, {side, "stereo"}}), "initial layout");
+    check(bus(true, 1).enabled && (bus(true, 1).flags & AAP_BUS_FLAG_OPTIONAL) && !(bus(true, 0).flags & AAP_BUS_FLAG_OPTIONAL), "the sidechain is optional");
+
+    check(ext->set_bus_enabled(ext, plugin, side, false), "disable the sidechain");
+    auto info = bus(true, 1);
+    check(!info.enabled && info.channel_count == 2 && !strcmp(info.layout, "stereo"), "a disabled bus reports its layout");
+    check(!ext->set_bus_enabled(ext, plugin, 99, true) && !ext->set_bus_enabled(ext, plugin, 0x200, true), "unknown buses");
+
+    check(apply({{side, "mono"}}), "the layout of a disabled bus");
+    info = bus(true, 1);
+    check(!info.enabled && info.channel_count == 1 && !strcmp(info.layout, "mono"), "it stays disabled with the new layout");
+    check(!apply({{in, "5.1"}, {out, "5.1"}, {side, "5.1"}}), "an unsupported layout of the disabled bus");
+    check(!apply({{in, "5.1"}}), "an unsupported combination");
+    check(bus(true, 0).channel_count == 2 && bus(false, 0).channel_count == 2 && bus(true, 1).channel_count == 1, "a refused request changes nothing");
+    check(apply({{in, "5.1"}, {out, "5.1"}}) && bus(true, 0).channel_count == 6 && !bus(true, 1).enabled, "other buses keep theirs");
+
+    check(ext->set_bus_enabled(ext, plugin, side, true), "enable it again");
+    info = bus(true, 1);
+    check(info.enabled && info.channel_count == 1, "it has the layout set while disabled");
+}
 }
 
 juce::AudioProcessor* createPluginFilter() { return new Probe(); }
@@ -136,11 +174,12 @@ int main() {
     try {
         for (auto& expected : expectedLayouts())
             run(plugin, expected);
+        enabledBuses(plugin);
         factory->release(factory, plugin);
     } catch (const std::exception& e) {
         fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
     }
-    puts("PASS: the wrapper maps each AAP channel to its speaker, for every layout tag");
+    puts("PASS: the wrapper maps each AAP channel to its speaker, for every layout tag, and enables buses without a layout");
     return 0;
 }

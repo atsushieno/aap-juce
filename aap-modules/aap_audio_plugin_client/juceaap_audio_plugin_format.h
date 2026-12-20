@@ -43,6 +43,7 @@ class AndroidAudioPluginInstance : public juce::AudioPluginInstance, private juc
     bool adopting_plugin_layout{false};
     void handleAsyncUpdate() override;
     void adoptPluginBusLayout();
+    void syncEnabledBuses();
     bool matchesPluginBusLayout(const BusesLayout& layouts) const;
     std::map<int32_t,int32_t> portMapAapToJuce{};
     // The JUCE channel for each AAP channel of each audio bus (input, output), built in prepareToPlay().

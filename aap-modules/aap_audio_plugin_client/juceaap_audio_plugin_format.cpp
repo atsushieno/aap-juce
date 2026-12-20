@@ -350,11 +350,15 @@ void AndroidAudioPluginInstance::postProcessBuffers(AudioBuffer<float> &audioBuf
 
     for (int b = 0, nb = std::min(native->getNumBuses(AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT), getBusCount(false)); b < nb; b++) {
         auto bus = native->getBus(AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT, b);
-        for (int ch = 0, nc = std::min(bus->getChannelCount(), getChannelCountOfBus(false, b)); ch < nc; ch++) {
+        for (int ch = 0, nc = getChannelCountOfBus(false, b); ch < nc; ch++) {
             auto juceChannel = getChannelIndexInProcessBlockBuffer(false, b, toJuceChannel(false, b, ch));
-            if (juceChannel < audioBuffer.getNumChannels())
+            if (juceChannel >= audioBuffer.getNumChannels())
+                continue;
+            if (ch < bus->getChannelCount())
                 memcpy((void *) audioBuffer.getWritePointer(juceChannel), buffer->get_buffer(buffer, bus->getPortIndex(ch)),
                        audioBuffer.getNumSamples() * sizeof(float));
+            else
+                audioBuffer.clear(juceChannel, 0, audioBuffer.getNumSamples());
         }
     }
 
@@ -388,10 +392,9 @@ void AndroidAudioPluginInstance::postProcessBuffers(AudioBuffer<float> &audioBuf
 }
 
 static juce::AudioChannelSet toJuceChannelSet(const aap::BusInformation* bus) {
-    if (!bus->isEnabled() || bus->getChannelCount() == 0)
-        return juce::AudioChannelSet::disabled();
-    auto set = fromAAPBusLayout(bus->getLayout(), bus->getChannelCount());
-    return set.size() == bus->getChannelCount() ? set : juce::AudioChannelSet::discreteChannels(bus->getChannelCount());
+    auto count = bus->getLayoutChannelCount();
+    auto set = fromAAPBusLayout(bus->getLayout(), count);
+    return set.size() == count ? set : juce::AudioChannelSet::discreteChannels(count);
 }
 
 // Each AAP audio bus becomes a JUCE bus, in the same order.
@@ -400,10 +403,36 @@ juce::AudioProcessor::BusesProperties AndroidAudioPluginInstance::createJuceBuse
     for (auto direction : {AAP_PORT_DIRECTION_INPUT, AAP_PORT_DIRECTION_OUTPUT}) {
         for (int b = 0, n = native->getNumBuses(AAP_BUS_KIND_AUDIO, direction); b < n; b++) {
             auto bus = native->getBus(AAP_BUS_KIND_AUDIO, direction, b);
-            ret.addBus(direction == AAP_PORT_DIRECTION_INPUT, bus->getName(), toJuceChannelSet(bus));
+            ret.addBus(direction == AAP_PORT_DIRECTION_INPUT, bus->getName(), toJuceChannelSet(bus), bus->isEnabled());
         }
     }
     return ret;
+}
+
+static bool hasSameLayout(const juce::AudioChannelSet& requested, const aap::BusInformation* bus) {
+    auto set = toJuceChannelSet(bus);
+    return requested.size() == set.size() && (requested == set || requested.isDiscreteLayout() || set.isDiscreteLayout());
+}
+
+void AndroidAudioPluginInstance::syncEnabledBuses() {
+    auto remote = dynamic_cast<aap::RemotePluginInstance*>(native);
+    if (!remote)
+        return;
+    for (bool isInput : {true, false}) {
+        auto direction = isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
+        for (int b = 0; b < std::min(native->getNumBuses(AAP_BUS_KIND_AUDIO, direction), getBusCount(isInput)); b++) {
+            auto bus = native->getBus(AAP_BUS_KIND_AUDIO, direction, b);
+            const bool enabled = getBus(isInput, b)->isEnabled();
+            if (bus->isEnabled() == enabled || (!enabled && !(bus->getFlags() & AAP_BUS_FLAG_OPTIONAL)))
+                continue;
+            if (remote->getInstanceState() == aap::PLUGIN_INSTANTIATION_STATE_ACTIVE)
+                remote->deactivate();
+            auto error = remote->setBusEnabled(bus->getId(), enabled);
+            if (!error.empty())
+                aap::a_log_f(AAP_LOG_LEVEL_WARN, AAP_JUCE_LOG_TAG, "Bus %d (%s) was not %s: %s", b,
+                             isInput ? "input" : "output", enabled ? "enabled" : "disabled", error.c_str());
+        }
+    }
 }
 
 // Each JUCE bus has the layout of its AAP bus, or is disabled only on the JUCE side. If either of
@@ -415,11 +444,7 @@ bool AndroidAudioPluginInstance::matchesPluginBusLayout(const BusesLayout& layou
         if (sets.size() != native->getNumBuses(AAP_BUS_KIND_AUDIO, direction))
             return false;
         for (int b = 0; b < sets.size(); b++) {
-            if (sets[b].isDisabled())
-                continue;
-            auto set = toJuceChannelSet(native->getBus(AAP_BUS_KIND_AUDIO, direction, b));
-            if (sets[b].size() != set.size() ||
-                (sets[b] != set && !sets[b].isDiscreteLayout() && !set.isDiscreteLayout()))
+            if (!sets[b].isDisabled() && !hasSameLayout(sets[b], native->getBus(AAP_BUS_KIND_AUDIO, direction, b)))
                 return false;
         }
     }
@@ -447,9 +472,11 @@ bool AndroidAudioPluginInstance::canApplyBusesLayout(const BusesLayout& layouts)
         if (sets.size() != native->getNumBuses(AAP_BUS_KIND_AUDIO, direction))
             return false;
         for (int b = 0; b < sets.size() && request.count < AAP_MAX_BUSES; b++) {
+            auto aapBus = native->getBus(AAP_BUS_KIND_AUDIO, direction, b);
+            if (sets[b].isDisabled() || hasSameLayout(sets[b], aapBus))
+                continue;
             auto& bus = request.buses[request.count++];
-            bus.id = native->getBus(AAP_BUS_KIND_AUDIO, direction, b)->getId();
-            bus.enabled = !sets[b].isDisabled();
+            bus.id = aapBus->getId();
             bus.channel_count = sets[b].size();
             strncpy(bus.layout, toAAPBusLayout(sets[b]).c_str(), AAP_MAX_BUS_LAYOUT_CHARS - 1);
         }
@@ -494,11 +521,18 @@ void AndroidAudioPluginInstance::adoptPluginBusLayout() {
             adopting_plugin_layout = false;
             return;
         }
-        for (int b = 0; b < count; b++)
-            (isInput ? layouts.inputBuses : layouts.outputBuses).add(toJuceChannelSet(native->getBus(AAP_BUS_KIND_AUDIO, direction, b)));
+        for (int b = 0; b < count; b++) {
+            auto bus = native->getBus(AAP_BUS_KIND_AUDIO, direction, b);
+            (isInput ? layouts.inputBuses : layouts.outputBuses).add(bus->isEnabled() ? toJuceChannelSet(bus) : juce::AudioChannelSet::disabled());
+        }
     }
     if (!setBusesLayout(layouts))
         aap::a_log_f(AAP_LOG_LEVEL_WARN, AAP_JUCE_LOG_TAG, "Could not follow the plugin bus layout");
+    for (bool isInput : {true, false})
+        for (int b = 0, n = getBusCount(isInput); b < n; b++)
+            if (!getBus(isInput, b)->isEnabled())
+                getBus(isInput, b)->setCurrentLayoutWithoutEnabling(toJuceChannelSet(
+                        native->getBus(AAP_BUS_KIND_AUDIO, isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT, b)));
     adopting_plugin_layout = false;
 }
 
@@ -614,6 +648,7 @@ AndroidAudioPluginInstance::prepareToPlay(double sampleRate, int maximumExpected
     sent_playhead_tempo = 0;
     sent_playhead_meter = 0;
 
+    syncEnabledBuses();
     updateChannelOrders();
     native->prepare(maximumExpectedSamplesPerBlock, (int32_t) sampleRate);
     applyOfflineMode();
