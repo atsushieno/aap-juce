@@ -24,6 +24,7 @@
 #include "aap/ext/latency.h"
 #include "aap/ext/gui.h"
 #include "cmidi2.h"
+#include "juceaap_bus_layouts.h"
 
 #if ANDROID
 #include <dlfcn.h>
@@ -577,54 +578,6 @@ public:
             juce_processor->getBus(false, 0)->enable();
     }
 
-    static std::string toAAPBusLayout(const juce::AudioChannelSet& set) {
-        if (set == juce::AudioChannelSet::mono())
-            return "mono";
-        if (set == juce::AudioChannelSet::stereo())
-            return "stereo";
-        if (set == juce::AudioChannelSet::createLCR())
-            return "lcr";
-        if (set == juce::AudioChannelSet::quadraphonic())
-            return "quad";
-        if (set == juce::AudioChannelSet::create5point1())
-            return "5.1";
-        if (set == juce::AudioChannelSet::create7point1())
-            return "7.1";
-#if JUCE_MAJOR_VERSION >= 7
-        if (set == juce::AudioChannelSet::create7point1point4())
-            return "7.1.4";
-#endif
-        if (set.getAmbisonicOrder() >= 0)
-            return "ambisonic(" + std::to_string(set.getAmbisonicOrder()) + ")";
-        return "discrete(" + std::to_string(set.size()) + ")";
-    }
-
-    static juce::AudioChannelSet fromAAPBusLayout(const char* layout, int32_t channelCount) {
-        std::string tag{layout};
-        if (tag == "mono")
-            return juce::AudioChannelSet::mono();
-        if (tag == "stereo")
-            return juce::AudioChannelSet::stereo();
-        if (tag == "lcr")
-            return juce::AudioChannelSet::createLCR();
-        if (tag == "quad")
-            return juce::AudioChannelSet::quadraphonic();
-        if (tag == "5.1")
-            return juce::AudioChannelSet::create5point1();
-        if (tag == "7.1")
-            return juce::AudioChannelSet::create7point1();
-#if JUCE_MAJOR_VERSION >= 7
-        if (tag == "7.1.4")
-            return juce::AudioChannelSet::create7point1point4();
-#endif
-        int order = 0;
-        if (sscanf(layout, "ambisonic(%d)", &order) == 1)
-            return juce::AudioChannelSet::ambisonic(order);
-        if (tag.empty())
-            return juce::AudioChannelSet::canonicalChannelSet(channelCount);
-        return juce::AudioChannelSet::discreteChannels(channelCount);
-    }
-
     // Buses extension: JUCE buses are AAP audio buses, in the same order.
     int32_t getAudioBusCount(bool isInput) { return juce_processor->getBusCount(isInput); }
 
@@ -640,7 +593,7 @@ public:
         strncpy(info.name, bus->getName().toRawUTF8(), AAP_MAX_BUS_NAME_CHARS - 1);
         auto layout = bus->isEnabled() ? bus->getCurrentLayout() : bus->getDefaultLayout();
         info.channel_count = layout.size();
-        strncpy(info.layout, toAAPBusLayout(layout).c_str(), AAP_MAX_BUS_LAYOUT_CHARS - 1);
+        strncpy(info.layout, juceaap::toAAPBusLayout(layout).c_str(), AAP_MAX_BUS_LAYOUT_CHARS - 1);
         if (index > 0)
             info.flags = AAP_BUS_FLAG_OPTIONAL | (bus->isEnabledByDefault() ? AAP_BUS_FLAG_ENABLED_BY_DEFAULT : 0);
         info.enabled = bus->isEnabled();
@@ -657,7 +610,7 @@ public:
             auto& sets = isInput ? layout.inputBuses : layout.outputBuses;
             if (index >= sets.size())
                 return false;
-            sets.getReference(index) = bus.enabled ? fromAAPBusLayout(bus.layout, bus.channel_count)
+            sets.getReference(index) = bus.enabled ? juceaap::fromAAPBusLayout(bus.layout, bus.channel_count)
                                                    : juce::AudioChannelSet::disabled();
             if (bus.enabled && sets[index].size() != bus.channel_count)
                 return false;
@@ -699,16 +652,18 @@ public:
                 }
             }
 
-            // The k-th channel over the JUCE buses (in bus order) goes to the k-th AAP audio port of
-            // the same direction. In bus mode, AAP audio ports are exactly the bus channels.
+            // The k-th AAP audio port of each direction is the k-th channel over the JUCE buses (in bus
+            // order), in the AAP channel order of each bus. In bus mode, they match exactly.
             for (bool isInput : {true, false}) {
                 auto& aapPorts = isInput ? aapAudioIn : aapAudioOut;
                 auto& mappings = isInput ? audio_in_mappings : audio_out_mappings;
                 size_t k = 0;
                 for (int b = 0, nb = juce_processor->getBusCount(isInput); b < nb; b++)
-                    for (int ch = 0, nc = juce_processor->getBus(isInput, b)->getNumberOfChannels(); ch < nc; ch++, k++)
+                    for (auto ch : juceaap::getJuceChannelsInAAPOrder(juce_processor->getBus(isInput, b)->getCurrentLayout())) {
                         if (k < aapPorts.size())
                             mappings.push_back({aapPorts[k], juce_processor->getChannelIndexInProcessBlockBuffer(isInput, b, ch)});
+                        k++;
+                    }
             }
         }
 

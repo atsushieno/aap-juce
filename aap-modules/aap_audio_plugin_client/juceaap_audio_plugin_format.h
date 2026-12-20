@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <vector>
 #include "cmidi2.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_extra/juce_gui_extra.h>
@@ -43,6 +45,10 @@ class AndroidAudioPluginInstance : public juce::AudioPluginInstance, private juc
     void adoptPluginBusLayout();
     bool matchesPluginBusLayout(const BusesLayout& layouts) const;
     std::map<int32_t,int32_t> portMapAapToJuce{};
+    // The JUCE channel for each AAP channel of each audio bus (input, output), built in prepareToPlay().
+    std::array<std::vector<std::vector<int>>, 2> channel_orders{};
+    void updateChannelOrders();
+    int toJuceChannel(bool isInput, int bus, int aapChannel) const;
     void preProcessBuffers(AudioBuffer<float> &audioBuffer, MidiBuffer &midiMessages);
     void postProcessBuffers(AudioBuffer<float> &buffer, MidiBuffer &midiMessages);
 

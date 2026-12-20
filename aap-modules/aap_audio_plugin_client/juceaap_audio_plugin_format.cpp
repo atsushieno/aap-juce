@@ -7,6 +7,7 @@
 #include <libgen.h>
 #include <unistd.h>
 #include "cmidi2.h"
+#include "juceaap_bus_layouts.h"
 #include <aap/ext/parameters.h>
 #if ANDROID
 #include <android/sharedmem.h>
@@ -192,6 +193,25 @@ void writeTimingMetaEvent(UmpInputWriter& writer, const uint8_t* data, int size,
 }
 } // namespace
 
+// Channels are reordered only where both sides agree on the speakers; otherwise they are kept as is.
+void AndroidAudioPluginInstance::updateChannelOrders() {
+    for (bool isInput : {true, false}) {
+        auto direction = isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
+        auto& orders = channel_orders[isInput ? 0 : 1];
+        orders.clear();
+        for (int b = 0, n = std::min(native->getNumBuses(AAP_BUS_KIND_AUDIO, direction), getBusCount(isInput)); b < n; b++) {
+            auto set = getBus(isInput, b)->getCurrentLayout();
+            auto matches = toAAPBusLayout(set) == native->getBus(AAP_BUS_KIND_AUDIO, direction, b)->getLayout();
+            orders.emplace_back(matches ? getJuceChannelsInAAPOrder(set) : std::vector<int>{});
+        }
+    }
+}
+
+int AndroidAudioPluginInstance::toJuceChannel(bool isInput, int bus, int aapChannel) const {
+    auto& orders = channel_orders[isInput ? 0 : 1];
+    return (size_t) bus < orders.size() && (size_t) aapChannel < orders[bus].size() ? orders[bus][aapChannel] : aapChannel;
+}
+
 void AndroidAudioPluginInstance::preProcessBuffers(AudioBuffer<float> &audioBuffer,
                                                         MidiBuffer &midiMessages) {
     // FIXME: RT lock
@@ -205,7 +225,7 @@ void AndroidAudioPluginInstance::preProcessBuffers(AudioBuffer<float> &audioBuff
         auto juceChannels = b < getBusCount(true) ? getChannelCountOfBus(true, b) : 0;
         for (int ch = 0, nc = bus->getChannelCount(); ch < nc; ch++) {
             auto dst = buffer->get_buffer(buffer, bus->getPortIndex(ch));
-            auto juceChannel = ch < juceChannels ? getChannelIndexInProcessBlockBuffer(true, b, ch) : -1;
+            auto juceChannel = ch < juceChannels ? getChannelIndexInProcessBlockBuffer(true, b, toJuceChannel(true, b, ch)) : -1;
             if (juceChannel >= 0 && juceChannel < audioBuffer.getNumChannels())
                 memcpy(dst, (void *) audioBuffer.getReadPointer(juceChannel), audioBuffer.getNumSamples() * sizeof(float));
             else
@@ -331,7 +351,7 @@ void AndroidAudioPluginInstance::postProcessBuffers(AudioBuffer<float> &audioBuf
     for (int b = 0, nb = std::min(native->getNumBuses(AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT), getBusCount(false)); b < nb; b++) {
         auto bus = native->getBus(AAP_BUS_KIND_AUDIO, AAP_PORT_DIRECTION_OUTPUT, b);
         for (int ch = 0, nc = std::min(bus->getChannelCount(), getChannelCountOfBus(false, b)); ch < nc; ch++) {
-            auto juceChannel = getChannelIndexInProcessBlockBuffer(false, b, ch);
+            auto juceChannel = getChannelIndexInProcessBlockBuffer(false, b, toJuceChannel(false, b, ch));
             if (juceChannel < audioBuffer.getNumChannels())
                 memcpy((void *) audioBuffer.getWritePointer(juceChannel), buffer->get_buffer(buffer, bus->getPortIndex(ch)),
                        audioBuffer.getNumSamples() * sizeof(float));
@@ -370,11 +390,8 @@ void AndroidAudioPluginInstance::postProcessBuffers(AudioBuffer<float> &audioBuf
 static juce::AudioChannelSet toJuceChannelSet(const aap::BusInformation* bus) {
     if (!bus->isEnabled() || bus->getChannelCount() == 0)
         return juce::AudioChannelSet::disabled();
-    if (strcmp(bus->getLayout(), AAP_BUS_LAYOUT_MONO) == 0)
-        return juce::AudioChannelSet::mono();
-    if (strcmp(bus->getLayout(), AAP_BUS_LAYOUT_STEREO) == 0)
-        return juce::AudioChannelSet::stereo();
-    return juce::AudioChannelSet::discreteChannels(bus->getChannelCount());
+    auto set = fromAAPBusLayout(bus->getLayout(), bus->getChannelCount());
+    return set.size() == bus->getChannelCount() ? set : juce::AudioChannelSet::discreteChannels(bus->getChannelCount());
 }
 
 // Each AAP audio bus becomes a JUCE bus, in the same order.
@@ -389,34 +406,22 @@ juce::AudioProcessor::BusesProperties AndroidAudioPluginInstance::createJuceBuse
     return ret;
 }
 
-static std::string toAAPBusLayout(const juce::AudioChannelSet& set) {
-    if (set == juce::AudioChannelSet::mono())
-        return AAP_BUS_LAYOUT_MONO;
-    if (set == juce::AudioChannelSet::stereo())
-        return AAP_BUS_LAYOUT_STEREO;
-    if (set == juce::AudioChannelSet::createLCR())
-        return "lcr";
-    if (set == juce::AudioChannelSet::quadraphonic())
-        return "quad";
-    if (set == juce::AudioChannelSet::create5point1())
-        return "5.1";
-    if (set == juce::AudioChannelSet::create7point1())
-        return "7.1";
-    if (set.getAmbisonicOrder() >= 0)
-        return "ambisonic(" + std::to_string(set.getAmbisonicOrder()) + ")";
-    return aap::BusInformation::getDefaultLayoutForChannelCount(set.size());
-}
-
-// Each JUCE bus has the channel count of its AAP bus, or is disabled only on the JUCE side.
+// Each JUCE bus has the layout of its AAP bus, or is disabled only on the JUCE side. If either of
+// them assigns no speakers, then the same channel count is enough.
 bool AndroidAudioPluginInstance::matchesPluginBusLayout(const BusesLayout& layouts) const {
     for (bool isInput : {true, false}) {
         auto& sets = isInput ? layouts.inputBuses : layouts.outputBuses;
         auto direction = isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
         if (sets.size() != native->getNumBuses(AAP_BUS_KIND_AUDIO, direction))
             return false;
-        for (int b = 0; b < sets.size(); b++)
-            if (!sets[b].isDisabled() && sets[b].size() != native->getBus(AAP_BUS_KIND_AUDIO, direction, b)->getChannelCount())
+        for (int b = 0; b < sets.size(); b++) {
+            if (sets[b].isDisabled())
+                continue;
+            auto set = toJuceChannelSet(native->getBus(AAP_BUS_KIND_AUDIO, direction, b));
+            if (sets[b].size() != set.size() ||
+                (sets[b] != set && !sets[b].isDiscreteLayout() && !set.isDiscreteLayout()))
                 return false;
+        }
     }
     return true;
 }
@@ -609,6 +614,7 @@ AndroidAudioPluginInstance::prepareToPlay(double sampleRate, int maximumExpected
     sent_playhead_tempo = 0;
     sent_playhead_meter = 0;
 
+    updateChannelOrders();
     native->prepare(maximumExpectedSamplesPerBlock, (int32_t) sampleRate);
     applyOfflineMode();
     // JUCE hosts read the latency after prepareToPlay(), as JUCE plugins set it there.
