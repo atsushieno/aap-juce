@@ -633,6 +633,10 @@ void AndroidAudioPluginInstance::applyOfflineMode() {
     if (offline == offline_mode_applied ||
         !native->getPluginInformation()->hasExtension(AAP_OFFLINE_RENDERING_EXTENSION_URI))
         return;
+    if (offline && native->getStandardExtensions().isRealtimeProcessingRequired().value) {
+        aap::a_log_f(AAP_LOG_LEVEL_WARN, AAP_JUCE_LOG_TAG, "Plugin requires realtime processing. It stays in realtime mode.");
+        return;
+    }
     auto result = native->getStandardExtensions().setOfflineMode(
             offline ? AAP_OFFLINE_RENDERING_MODE_OFFLINE : AAP_OFFLINE_RENDERING_MODE_REALTIME);
     if (result.isOk() && result.value == AAP_OFFLINE_RENDERING_RESULT_OK)

@@ -1653,7 +1653,13 @@ aap_offline_rendering_result_t juceaap_set_offline_mode(aap_offline_rendering_ex
     return AAP_OFFLINE_RENDERING_RESULT_OK;
 }
 
-aap_offline_rendering_extension_t offline_rendering_ext{nullptr, juceaap_set_offline_mode};
+bool juceaap_is_realtime_processing_required(aap_offline_rendering_extension_t* ext, AndroidAudioPlugin* plugin) {
+    return false;
+}
+
+aap_offline_rendering_extension_t offline_rendering_ext{nullptr,
+                                                        juceaap_set_offline_mode,
+                                                        juceaap_is_realtime_processing_required};
 
 double juceaap_get_tail_length_in_seconds(aap_tail_extension_t* ext, AndroidAudioPlugin* plugin) {
     return ((JuceAAPWrapper*) plugin->plugin_specific)->getTailLengthInSeconds();

@@ -28,9 +28,15 @@ std::vector<std::string> events;
 
 struct RecordingExtensions : xs::ClientStandardExtensions {
     bool refuse{false};
+    bool realtimeRequired{false};
+    int realtimeQueries{0};
     aap::Result<aap_offline_rendering_result_t> setOfflineMode(aap_offline_rendering_mode_t mode) override {
         events.push_back(mode == AAP_OFFLINE_RENDERING_MODE_OFFLINE ? "offline" : "realtime");
         return {refuse ? AAP_OFFLINE_RENDERING_RESULT_GENERIC_FAILURE : AAP_OFFLINE_RENDERING_RESULT_OK, ""};
+    }
+    aap::Result<bool> isRealtimeProcessingRequired() override {
+        realtimeQueries++;
+        return {realtimeRequired, ""};
     }
 };
 
@@ -82,6 +88,7 @@ void declaredPlugin() {
 
     instance.prepareToPlay(48000, 64);
     expect("prepare activate", "the default mode sends nothing, so older services stay usable");
+    check(native.extensions.realtimeQueries == 0, "the realtime requirement is queried only for offline mode");
     instance.releaseResources();
     expect("deactivate", "release");
 
@@ -117,6 +124,25 @@ void declaredPlugin() {
     takeEvents();
 }
 
+void realtimeRequiringPlugin() {
+    auto info = makeInfo();
+    info.addExtension(PluginExtensionInformation{false, AAP_OFFLINE_RENDERING_EXTENSION_URI});
+    RecordingInstance native(&info);
+    native.extensions.realtimeRequired = true;
+    juceaap::AndroidAudioPluginInstance instance(&native);
+    instance.setNonRealtime(true);
+    instance.prepareToPlay(48000, 64);
+    expect("prepare activate", "offline mode is not sent to a plugin that requires realtime processing");
+    check(native.extensions.realtimeQueries == 1, "the realtime requirement is queried");
+    instance.releaseResources();
+    instance.setNonRealtime(false);
+    takeEvents();
+    instance.prepareToPlay(48000, 64);
+    expect("prepare activate", "the plugin has stayed in realtime mode");
+    instance.releaseResources();
+    takeEvents();
+}
+
 void undeclaredPlugin() {
     auto info = makeInfo();
     RecordingInstance native(&info);
@@ -124,6 +150,7 @@ void undeclaredPlugin() {
     instance.setNonRealtime(true);
     instance.prepareToPlay(48000, 64);
     expect("prepare activate", "nothing is sent to a plugin that does not declare the extension");
+    check(native.extensions.realtimeQueries == 0, "nor is it queried");
     instance.releaseResources();
     takeEvents();
 }
@@ -133,6 +160,7 @@ int main() {
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     try {
         declaredPlugin();
+        realtimeRequiringPlugin();
         undeclaredPlugin();
     } catch (const std::exception& e) {
         fprintf(stderr, "FAIL: %s\n", e.what());

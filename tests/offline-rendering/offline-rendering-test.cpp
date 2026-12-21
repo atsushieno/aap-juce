@@ -109,7 +109,8 @@ aap_buffer_t makeBuffer() {
 void run(AndroidAudioPlugin* plugin) {
     auto buffer = makeBuffer();
     auto ext = (aap_offline_rendering_extension_t*) plugin->get_extension(plugin, AAP_OFFLINE_RENDERING_EXTENSION_URI);
-    check(ext && ext->set_offline_mode, "the wrapper provides the extension");
+    check(ext && ext->set_offline_mode && ext->is_realtime_processing_required, "the wrapper provides the extension");
+    check(!ext->is_realtime_processing_required(ext, plugin), "JUCE plugins do not require realtime processing");
     auto setMode = [&](aap_offline_rendering_mode_t mode) {
         check(ext->set_offline_mode(ext, plugin, mode) == AAP_OFFLINE_RENDERING_RESULT_OK, "set_offline_mode succeeds");
     };
