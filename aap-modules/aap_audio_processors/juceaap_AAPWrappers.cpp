@@ -620,24 +620,38 @@ public:
         return juce_processor->setBusesLayout(layouts);
     }
 
-    // Applies the requested layout, if the JUCE processor supports it. The host prepares it again.
-    bool applyAudioBusLayout(const aap_bus_layout_request_t& request) {
-        const auto current = juce_processor->getBusesLayout();
-        auto layouts = current, allEnabled = current;
+    struct RequestedBusLayouts {
+        bool supported{false};
+        juce::AudioProcessor::BusesLayout layouts{};
         std::vector<std::pair<juce::AudioProcessor::Bus*, juce::AudioChannelSet>> disabledBuses{};
+    };
+
+    RequestedBusLayouts resolveBusLayoutRequest(const aap_bus_layout_request_t& request) {
+        RequestedBusLayouts ret{false, juce_processor->getBusesLayout()};
+        auto allEnabled = ret.layouts;
         for (int32_t i = 0; i < request.count; i++) {
             auto& entry = request.buses[i];
             auto bus = findAudioBus(entry.id);
             auto set = juceaap::fromAAPBusLayout(entry.layout, entry.channel_count);
             if (!bus || set.isDisabled() || set.size() != entry.channel_count)
-                return false;
+                return ret;
             getLayoutOfBus(allEnabled, bus) = set;
             if (bus->isEnabled())
-                getLayoutOfBus(layouts, bus) = set;
+                getLayoutOfBus(ret.layouts, bus) = set;
             else
-                disabledBuses.emplace_back(bus, set);
+                ret.disabledBuses.emplace_back(bus, set);
         }
-        if (!juce_processor->checkBusesLayoutSupported(layouts) || !juce_processor->checkBusesLayoutSupported(allEnabled))
+        ret.supported = juce_processor->checkBusesLayoutSupported(ret.layouts) && juce_processor->checkBusesLayoutSupported(allEnabled);
+        return ret;
+    }
+
+    bool isAudioBusLayoutSupported(const aap_bus_layout_request_t& request) { return resolveBusLayoutRequest(request).supported; }
+
+    // Applies the requested layout, if the JUCE processor supports it. The host prepares it again.
+    bool applyAudioBusLayout(const aap_bus_layout_request_t& request) {
+        const auto current = juce_processor->getBusesLayout();
+        auto [supported, layouts, disabledBuses] = resolveBusLayoutRequest(request);
+        if (!supported)
             return false;
         juce_processor->releaseResources();
         if (!juce_processor->setBusesLayout(layouts))
@@ -1635,6 +1649,11 @@ bool juceaap_apply_bus_layout(aap_buses_extension_t* ext, AndroidAudioPlugin* pl
     return wrapper->applyAudioBusLayout(*request);
 }
 
+bool juceaap_is_bus_layout_supported(aap_buses_extension_t* ext, AndroidAudioPlugin* plugin, const aap_bus_layout_request_t* request) {
+    auto wrapper = (JuceAAPWrapper*) plugin->plugin_specific;
+    return wrapper->isAudioBusLayoutSupported(*request);
+}
+
 bool juceaap_set_bus_enabled(aap_buses_extension_t* ext, AndroidAudioPlugin* plugin, uint32_t busId, bool enabled) {
     auto wrapper = (JuceAAPWrapper*) plugin->plugin_specific;
     return wrapper->setAudioBusEnabled(busId, enabled);
@@ -1644,7 +1663,8 @@ aap_buses_extension_t buses_ext{nullptr,
                                 juceaap_get_bus_count,
                                 juceaap_get_bus,
                                 juceaap_set_bus_enabled,
-                                juceaap_apply_bus_layout};
+                                juceaap_apply_bus_layout,
+                                juceaap_is_bus_layout_supported};
 
 aap_offline_rendering_result_t juceaap_set_offline_mode(aap_offline_rendering_extension_t* ext, AndroidAudioPlugin* plugin,
                                                         aap_offline_rendering_mode_t mode) {

@@ -140,7 +140,19 @@ void enabledBuses(AndroidAudioPlugin* plugin) {
             strcpy(entry.layout, tag);
             entry.channel_count = !strcmp(tag, "mono") ? 1 : !strcmp(tag, "stereo") ? 2 : 6;
         }
-        return ext->apply_layout(ext, plugin, &request);
+        auto describe = [&] {
+            std::string ret;
+            for (bool isInput : {true, false})
+                for (int i = 0; i < (isInput ? 2 : 1); i++)
+                    ret += std::string{bus(isInput, i).layout} + (bus(isInput, i).enabled ? "+" : "-");
+            return ret;
+        };
+        auto before = describe();
+        auto supported = ext->is_layout_supported(ext, plugin, &request);
+        check(describe() == before, "a layout query changes nothing");
+        auto applied = ext->apply_layout(ext, plugin, &request);
+        check(supported == applied, "a layout query agrees with the result");
+        return applied;
     };
     auto in = bus(true, 0).id, out = bus(false, 0).id, side = bus(true, 1).id;
     check(apply({{in, "stereo"}, {out, "stereo"}, {side, "stereo"}}), "initial layout");

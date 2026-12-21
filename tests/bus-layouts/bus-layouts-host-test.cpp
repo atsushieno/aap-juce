@@ -180,6 +180,7 @@ struct FakeService {
     std::vector<uint8_t> memory;
     std::vector<int32_t> requests;
     bool refuse{false};
+    bool supportsLayouts{true};
     float sidechainSeen{0};
 
     FakeService() {
@@ -208,6 +209,10 @@ struct FakeService {
             memcpy(&request, memory.data(), sizeof(request));
             accepted = !refuse;
             if (accepted) { layout.buses[request.id].enabled = request.enabled; layout.generation++; }
+        } else if (opcode == OPCODE_BUSES_IS_LAYOUT_SUPPORTED) {
+            accepted = supportsLayouts;
+        } else if (opcode == OPCODE_BUSES_APPLY_LAYOUT && refuse) {
+            accepted = 0;
         } else if (opcode == OPCODE_BUSES_APPLY_LAYOUT) {
             aap_bus_layout_request_t request;
             memcpy(&request, memory.data(), sizeof(request));
@@ -310,7 +315,27 @@ void enabledBuses() {
     auto layouts = instance.getBusesLayout();
     layouts.getChannelSet(true, 0) = layouts.getChannelSet(false, 0) = Set::create5point1();
     layouts.getChannelSet(true, 1) = Set::disabled();
+    const auto previous = instance.getBusesLayout();
+    fake.supportsLayouts = false;
+    check(!instance.setBusesLayout(layouts) && instance.getBusesLayout() == previous, "the plugin does not support the layout");
+    fake.supportsLayouts = true;
+    instance.prepareToPlay(48000, FRAMES);
+    check(fake.requests == std::vector<int32_t>{OPCODE_BUSES_IS_LAYOUT_SUPPORTED}, "nothing to apply");
     check(instance.setBusesLayout(layouts), "layout change");
+    check(native.getInstanceState() == PLUGIN_INSTANTIATION_STATE_ACTIVE &&
+          !strcmp(fake.layout.buses[FakeService::MAIN_IN].layout, "stereo"), "the plugin keeps its layout until it is prepared");
+    process();
+    check(instance.setBusesLayout(previous) && instance.setBusesLayout(layouts), "back and forth");
+    fake.requests.clear();
+    check(side->enable() && side->enable(false), "other buses can change meanwhile");
+    check(fake.requests.empty(), "without asking the plugin again");
+    fake.refuse = true;
+    instance.prepareToPlay(48000, FRAMES);
+    check(native.getInstanceState() == PLUGIN_INSTANTIATION_STATE_ACTIVE, "a refused layout does not stop the instance");
+    process();
+    fake.refuse = false;
+    fake.requests.clear();
+    instance.releaseResources();
     instance.prepareToPlay(48000, FRAMES);
     check(fake.requests == std::vector<int32_t>{OPCODE_BUSES_APPLY_LAYOUT, OPCODE_BUSES_SET_BUS_ENABLED}, "one layout and one bus request");
     check(!strcmp(fake.layout.buses[FakeService::MAIN_IN].layout, "5.1") && !strcmp(fake.layout.buses[FakeService::SIDECHAIN_IN].layout, "stereo") &&

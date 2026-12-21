@@ -451,21 +451,21 @@ bool AndroidAudioPluginInstance::matchesPluginBusLayout(const BusesLayout& layou
     return true;
 }
 
-// JUCE may change layouts without canApplyBusesLayout() (e.g. setPlayConfigDetails()), so
-// only those that need no change on the plugin side are supported here.
-bool AndroidAudioPluginInstance::isBusesLayoutSupported(const BusesLayout& layouts) const {
-    return adopting_plugin_layout || matchesPluginBusLayout(layouts);
+bool AndroidAudioPluginInstance::matchesCurrentBusLayout(const BusesLayout& layouts) const {
+    for (bool isInput : {true, false}) {
+        auto& sets = isInput ? layouts.inputBuses : layouts.outputBuses;
+        if (sets.size() != getBusCount(isInput))
+            return false;
+        for (int b = 0; b < sets.size(); b++) {
+            if (!sets[b].isDisabled() && sets[b] != getBus(isInput, b)->getLastEnabledLayout())
+                return false;
+        }
+    }
+    return true;
 }
 
-// The AAP plugin accepts or rejects a whole layout atomically, so it is requested here: JUCE
-// changes its buses right after this check succeeds. The host prepares the instance again.
-bool AndroidAudioPluginInstance::canApplyBusesLayout(const BusesLayout& layouts) const {
-    if (adopting_plugin_layout || layouts == getBusesLayout() || matchesPluginBusLayout(layouts))
-        return true;
-    auto remote = dynamic_cast<aap::RemotePluginInstance*>(native);
-    if (!remote)
-        return false;
-    aap_bus_layout_request_t request{};
+bool AndroidAudioPluginInstance::createLayoutRequest(const BusesLayout& layouts, aap_bus_layout_request_t& request) const {
+    request = {};
     for (bool isInput : {true, false}) {
         auto& sets = isInput ? layouts.inputBuses : layouts.outputBuses;
         auto direction = isInput ? AAP_PORT_DIRECTION_INPUT : AAP_PORT_DIRECTION_OUTPUT;
@@ -481,17 +481,48 @@ bool AndroidAudioPluginInstance::canApplyBusesLayout(const BusesLayout& layouts)
             strncpy(bus.layout, toAAPBusLayout(sets[b]).c_str(), AAP_MAX_BUS_LAYOUT_CHARS - 1);
         }
     }
-    bool wasActive = remote->getInstanceState() == aap::PLUGIN_INSTANTIATION_STATE_ACTIVE;
+    return true;
+}
+
+// JUCE may change layouts without canApplyBusesLayout() (e.g. setPlayConfigDetails()), so
+// only those that need no change on the plugin side are supported here.
+bool AndroidAudioPluginInstance::isBusesLayoutSupported(const BusesLayout& layouts) const {
+    return adopting_plugin_layout || matchesPluginBusLayout(layouts) || matchesCurrentBusLayout(layouts);
+}
+
+// The AAP plugin accepts or rejects a whole layout atomically, so it is requested here: JUCE
+// changes its buses right after this check succeeds. The host prepares the instance again.
+bool AndroidAudioPluginInstance::canApplyBusesLayout(const BusesLayout& layouts) const {
+    if (layouts == getBusesLayout() || isBusesLayoutSupported(layouts))
+        return true;
+    auto remote = dynamic_cast<aap::RemotePluginInstance*>(native);
+    if (!remote)
+        return false;
+    aap_bus_layout_request_t request{};
+    if (!createLayoutRequest(layouts, request))
+        return false;
+    const bool wasActive = remote->getInstanceState() == aap::PLUGIN_INSTANTIATION_STATE_ACTIVE;
     if (wasActive)
         remote->deactivate();
+    auto supported = remote->isBusLayoutSupported(request);
+    if (wasActive)
+        remote->activate();
+    if (!supported.isOk())
+        aap::a_log_f(AAP_LOG_LEVEL_WARN, AAP_JUCE_LOG_TAG, "Could not query the bus layout: %s", supported.error.c_str());
+    return supported.isOk() && supported.value;
+}
+
+void AndroidAudioPluginInstance::syncBusLayouts() {
+    auto remote = dynamic_cast<aap::RemotePluginInstance*>(native);
+    const auto layouts = getBusesLayout();
+    aap_bus_layout_request_t request{};
+    if (!remote || matchesPluginBusLayout(layouts) || !createLayoutRequest(layouts, request))
+        return;
+    if (remote->getInstanceState() == aap::PLUGIN_INSTANTIATION_STATE_ACTIVE)
+        remote->deactivate();
     auto error = remote->applyBusLayout(request);
-    if (!error.empty()) {
-        aap::a_log_f(AAP_LOG_LEVEL_WARN, AAP_JUCE_LOG_TAG, "The bus layout was not applied: %s", error.c_str());
-        if (wasActive && remote->getInstanceState() == aap::PLUGIN_INSTANTIATION_STATE_INACTIVE)
-            remote->activate();
-        return false;
-    }
-    return true;
+    if (!error.empty())
+        aap::a_log_f(AAP_LOG_LEVEL_ERROR, AAP_JUCE_LOG_TAG, "The bus layout was not applied: %s", error.c_str());
 }
 
 bool AndroidAudioPluginInstance::canApplyBusCountChange(bool isInput, bool isAdding, BusProperties& outProperties) {
@@ -652,6 +683,7 @@ AndroidAudioPluginInstance::prepareToPlay(double sampleRate, int maximumExpected
     sent_playhead_tempo = 0;
     sent_playhead_meter = 0;
 
+    syncBusLayouts();
     syncEnabledBuses();
     updateChannelOrders();
     native->prepare(maximumExpectedSamplesPerBlock, (int32_t) sampleRate);
