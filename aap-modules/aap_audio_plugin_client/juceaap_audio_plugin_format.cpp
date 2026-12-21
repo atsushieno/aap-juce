@@ -490,8 +490,8 @@ bool AndroidAudioPluginInstance::isBusesLayoutSupported(const BusesLayout& layou
     return adopting_plugin_layout || matchesPluginBusLayout(layouts) || matchesCurrentBusLayout(layouts);
 }
 
-// The AAP plugin accepts or rejects a whole layout atomically, so it is requested here: JUCE
-// changes its buses right after this check succeeds. The host prepares the instance again.
+// The AAP plugin accepts or rejects a whole layout atomically, so it is only queried here: JUCE
+// changes its buses right after this check succeeds. The plugin follows in prepareToPlay().
 bool AndroidAudioPluginInstance::canApplyBusesLayout(const BusesLayout& layouts) const {
     if (layouts == getBusesLayout() || isBusesLayoutSupported(layouts))
         return true;
