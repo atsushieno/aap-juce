@@ -258,25 +258,34 @@ void AndroidAudioPluginInstance::preProcessBuffers(AudioBuffer<float> &audioBuff
 
         uint32_t tempo = 0;
         uint16_t meter = 0;
+        bool playing = false;
+        double quarterNotes = -1.0, quarterNotesPerSecond = 2.0;
         if (auto* playhead = getPlayHead()) {
 #if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
             if (auto position = playhead->getPosition()) {
-                if (auto bpm = position->getBpm())
+                if (auto bpm = position->getBpm()) {
                     tempo = encodeTempo(*bpm);
+                    quarterNotesPerSecond = *bpm / 60.0;
+                }
                 if (auto signature = position->getTimeSignature())
                     meter = encodeMeter(signature->numerator, signature->denominator);
+                playing = position->getIsPlaying();
+                quarterNotes = position->getPpqPosition().orFallback(-1.0);
             }
 #else
             AudioPlayHead::CurrentPositionInfo position;
             if (playhead->getCurrentPosition(position)) {
                 tempo = encodeTempo(position.bpm);
+                quarterNotesPerSecond = position.bpm / 60.0;
                 meter = encodeMeter(position.timeSigNumerator, position.timeSigDenominator);
+                playing = position.isPlaying;
+                quarterNotes = position.ppqPosition;
             }
 #endif
         }
 
         // Playhead information describes the start of the block, before timestamped MIDI events.
-        uint32_t playheadWords[2 * flexDataWords];
+        uint32_t playheadWords[2 * flexDataWords + 1];
         UmpInputWriter playheadWriter{playheadWords, wordCapacity - usedWords};
         if (tempo == 0) {
             sent_playhead_tempo = 0;
@@ -293,6 +302,25 @@ void AndroidAudioPluginInstance::preProcessBuffers(AudioBuffer<float> &audioBuff
                 writeMeter(event, meter, 8); // Eight thirty-second notes in a quarter note.
                 sent_playhead_meter = meter;
             }
+        }
+        if (playing != sent_playhead_playing) {
+            // Start rewinds the plugin's playhead, so resuming from where the playback stopped is Continue.
+            // (The host may stop within a block, or go back to where it started when it stops.)
+            // These messages do not tell the position: the plugin does not know if the transport was relocated.
+            constexpr double tolerance = 1e-3;
+            const bool resuming = quarterNotes > 0.0 && last_played_to >= 0.0 &&
+                    quarterNotes >= last_played_from - tolerance && quarterNotes <= last_played_to + tolerance;
+            const auto status = !playing ? CMIDI2_SYSTEM_STATUS_STOP
+                    : resuming ? CMIDI2_SYSTEM_STATUS_CONTINUE : CMIDI2_SYSTEM_STATUS_START;
+            if (auto* event = playheadWriter.reserve(1, 0)) {
+                *event = cmidi2_ump_system_message(0, status, 0, 0);
+                sent_playhead_playing = playing;
+            }
+        }
+        if (playing) {
+            last_played_from = quarterNotes;
+            last_played_to = quarterNotes < 0.0 || sample_rate <= 0 ? -1.0
+                    : quarterNotes + quarterNotesPerSecond * audioBuffer.getNumSamples() / sample_rate;
         }
         const auto playheadWordCount = playheadWriter.next - playheadWords;
         if (playheadWordCount != 0) {
@@ -682,6 +710,8 @@ AndroidAudioPluginInstance::prepareToPlay(double sampleRate, int maximumExpected
     block_size = maximumExpectedSamplesPerBlock;
     sent_playhead_tempo = 0;
     sent_playhead_meter = 0;
+    sent_playhead_playing = false;
+    last_played_from = last_played_to = -1.0;
 
     syncBusLayouts();
     syncEnabledBuses();

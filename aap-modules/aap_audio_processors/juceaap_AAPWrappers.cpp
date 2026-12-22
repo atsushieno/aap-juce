@@ -167,6 +167,42 @@ class JuceAAPWrapper : public JuceAAPAndroidViewSupport, juce::AudioPlayHead, ju
         return position.bpm;
 #endif
     }
+
+    static bool isPlayHeadPlaying(const PlayHeadPosition& position) {
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+        return position.getIsPlaying();
+#else
+        return position.isPlaying;
+#endif
+    }
+
+    static void setPlayHeadPlaying(PlayHeadPosition& position, bool isPlaying) {
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+        position.setIsPlaying(isPlaying);
+#else
+        position.isPlaying = isPlaying;
+#endif
+    }
+
+    static void rewindPlayHead(PlayHeadPosition& position) {
+#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
+        position.setTimeInSamples(0);
+        position.setTimeInSeconds(0.0);
+        position.setPpqPosition(0.0);
+        position.setPpqPositionOfLastBarStart(0.0);
+#else
+        position.timeInSamples = 0;
+        position.timeInSeconds = 0;
+        position.ppqPosition = 0;
+        position.ppqPositionOfLastBarStart = 0;
+#endif
+    }
+
+    // How far the transport moves within a process() call. It does not move while it is stopped.
+    struct PlayHeadAdvance {
+        int32_t frames{0};
+        double quarterNotes{0.0};
+    };
     int android_preferred_view_width{0};
     int android_preferred_view_height{0};
     JavaVM* jvm{nullptr};
@@ -719,10 +755,9 @@ public:
 
 #if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
         play_head_position.setBpm(120);
-        play_head_position.setTimeInSamples(0);
-        play_head_position.setTimeInSeconds(0.0);
-        play_head_position.setPpqPosition(0.0);
-        play_head_position.setPpqPositionOfLastBarStart(0.0);
+        rewindPlayHead(play_head_position);
+        // It stays stopped until the host sends Start or Continue.
+        setPlayHeadPlaying(play_head_position, false);
         play_head_position.setTimeSignature(juce::AudioPlayHead::TimeSignature{4, 4});
 #else
         play_head_position.resetToDefault();
@@ -753,19 +788,6 @@ public:
             juce_processor->prepareToPlay(sample_rate, prepared_frames);
             notifyTailLengthIfChanged();
         }
-#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
-        play_head_position.setIsPlaying(true);
-#else
-        play_head_position.isPlaying = true;
-#endif
-    }
-
-    void deactivate() {
-#if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
-        play_head_position.setIsPlaying(false);
-#else
-        play_head_position.isPlaying = false;
-#endif
     }
 
     bool offline_mode{false};
@@ -967,7 +989,7 @@ public:
                                            *raw, *(raw + 1), *(raw + 2), *(raw + 3));
     }
 
-    double processMidiInputs(aap_buffer_t *audioBuffer, int32_t frameCount, PlayHeadPosition& nextPosition) {
+    PlayHeadAdvance processMidiInputs(aap_buffer_t *audioBuffer, int32_t frameCount, PlayHeadPosition& nextPosition) {
         sysex_offset = 0;
         juce_midi_messages.clear();
         const auto capacity = audioBuffer->get_buffer_size(audioBuffer, aap_midi2_in_port);
@@ -984,8 +1006,16 @@ public:
         };
 
         double bpm = getPlayHeadBpm(play_head_position);
-        double tempoTimesFrames = 0.0;
-        int32_t lastTempoFrame = 0;
+        bool playing = isPlayHeadPlaying(play_head_position);
+        PlayHeadAdvance advance{};
+        int32_t lastAdvanceFrame = 0;
+        const auto advanceTo = [&](int32_t frame) {
+            if (playing) {
+                advance.frames += frame - lastAdvanceFrame;
+                advance.quarterNotes += bpm * (frame - lastAdvanceFrame) / (60.0 * sample_rate);
+            }
+            lastAdvanceFrame = frame;
+        };
         size_t wordsRead = 0;
         // Playhead updates and parameter changes also apply to processors without MIDI input.
         while (wordsRead < wordCount) {
@@ -1001,6 +1031,24 @@ public:
                 positionInJRTimestamp += cmidi2_ump_get_jr_timestamp_timestamp(ump);
                 continue;
             }
+            if (messageType == CMIDI2_MESSAGE_TYPE_SYSTEM) {
+                const auto status = cmidi2_ump_get_status_byte(ump);
+                if (status != CMIDI2_SYSTEM_STATUS_START && status != CMIDI2_SYSTEM_STATUS_CONTINUE &&
+                    status != CMIDI2_SYSTEM_STATUS_STOP)
+                    continue;
+                const auto frame = timestampToFrame();
+                advanceTo(frame);
+                if (status == CMIDI2_SYSTEM_STATUS_START) {
+                    rewindPlayHead(nextPosition);
+                    advance = {};
+                }
+                playing = status != CMIDI2_SYSTEM_STATUS_STOP;
+                setPlayHeadPlaying(nextPosition, playing);
+                // JUCE reports the position at the start of processBlock().
+                if (frame == 0)
+                    play_head_position = nextPosition;
+                continue;
+            }
             if (messageType == CMIDI2_MESSAGE_TYPE_FLEX_DATA) {
                 if (cmidi2_ump_get_status_byte(ump) != 0x10 || // Complete packet addressed to the group.
                     cmidi2_ump_get_byte_at(ump, 2) != CMIDI2_FLEX_DATA_BANK_SETUP_AND_PERFORMANCE)
@@ -1011,8 +1059,7 @@ public:
                         const auto duration = cmidi2_ump_get_32_to_64(ump); // 10 ns per quarter note.
                         if (duration == 0)
                             continue;
-                        tempoTimesFrames += bpm * (frame - lastTempoFrame);
-                        lastTempoFrame = frame;
+                        advanceTo(frame);
                         bpm = 6'000'000'000.0 / duration;
 #if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
                         nextPosition.setBpm(bpm);
@@ -1062,10 +1109,9 @@ public:
             }
         }
 
-        const auto quarterNotes = (tempoTimesFrames + bpm * (frameCount - lastTempoFrame)) /
-                                  (60.0 * sample_rate);
+        advanceTo(frameCount);
         if (!juce_processor->acceptsMidi() || wordsRead == 0)
-            return quarterNotes;
+            return advance;
 
         positionInJRTimestamp = 0;
         // We could use cmidi2_convert_ump_to_midi1, but afterward we have to iterate midi1 bytes again...
@@ -1236,7 +1282,7 @@ public:
                 }
             }
         }
-        return quarterNotes;
+        return advance;
     }
 
     void processMidiOutputs(aap_buffer_t* buffer) {
@@ -1349,9 +1395,10 @@ public:
         resetJuceChannels(audioBuffer, frameCount);
 
         auto nextPosition = play_head_position;
-        const auto quarterNotes = aap_midi2_in_port >= 0
+        // Without a MIDI input port there is no way to start the transport.
+        const auto advance = aap_midi2_in_port >= 0
                 ? processMidiInputs(audioBuffer, frameCount, nextPosition)
-                : getPlayHeadBpm(play_head_position) * frameCount / (60.0 * sample_rate);
+                : PlayHeadAdvance{};
 
         // process data by the JUCE plugin
 #if ANDROID
@@ -1373,15 +1420,15 @@ public:
 #endif
 
         play_head_position = nextPosition;
-        const auto blockSeconds = static_cast<double>(frameCount) / sample_rate;
+        const auto advancedSeconds = static_cast<double>(advance.frames) / sample_rate;
 #if JUCEAAP_HAVE_AUDIO_PLAYHEAD_NEW_POSITION_INFO
-        play_head_position.setTimeInSamples(play_head_position.getTimeInSamples().orFallback(0) + frameCount);
-        play_head_position.setTimeInSeconds(play_head_position.getTimeInSeconds().orFallback(0.0) + blockSeconds);
-        play_head_position.setPpqPosition(play_head_position.getPpqPosition().orFallback(0.0) + quarterNotes);
+        play_head_position.setTimeInSamples(play_head_position.getTimeInSamples().orFallback(0) + advance.frames);
+        play_head_position.setTimeInSeconds(play_head_position.getTimeInSeconds().orFallback(0.0) + advancedSeconds);
+        play_head_position.setPpqPosition(play_head_position.getPpqPosition().orFallback(0.0) + advance.quarterNotes);
 #else
-        play_head_position.timeInSamples += frameCount;
-        play_head_position.timeInSeconds += blockSeconds;
-        play_head_position.ppqPosition += quarterNotes;
+        play_head_position.timeInSamples += advance.frames;
+        play_head_position.timeInSeconds += advancedSeconds;
+        play_head_position.ppqPosition += advance.quarterNotes;
 #endif
 
         clearMidiOutput(audioBuffer);
@@ -1539,8 +1586,7 @@ void juceaap_activate(AndroidAudioPlugin *plugin) {
     getWrapper(plugin)->activate();
 }
 
-void juceaap_deactivate(AndroidAudioPlugin *plugin) {
-    getWrapper(plugin)->deactivate();
+void juceaap_deactivate(AndroidAudioPlugin *) {
 }
 
 void juceaap_process(

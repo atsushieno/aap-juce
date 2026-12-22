@@ -5,7 +5,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH= cd -- "$here/.." && pwd)
-tests=${AAP_JUCE_TESTS:-offline-rendering tail latency bus-layouts}
+tests=${AAP_JUCE_TESTS:-offline-rendering tail latency bus-layouts transport}
 aapcore=${AAP_CORE_DIR:-$repo/../aap-core}
 modules=${JUCE_MODULES:-$repo/../aap-juce-dexed/external/dexed/libs/JUCE/modules}
 ndk=${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Library/Android/sdk/ndk/* | sort -V | tail -1)}

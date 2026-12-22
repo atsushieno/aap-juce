@@ -27,6 +27,9 @@ class AndroidAudioPluginInstance : public juce::AudioPluginInstance, private juc
     // Last playhead values sent. MIDI meta events can independently update the plugin's timing.
     uint32_t sent_playhead_tempo{0};
     uint16_t sent_playhead_meter{0};
+    bool sent_playhead_playing{false};
+    // The quarter notes range of the last block that the host's transport played. Negative if there is none.
+    double last_played_from{-1.0}, last_played_to{-1.0};
     int sample_rate;
     int block_size{0};
     // The last tail length that the plugin reported, for when it cannot be asked.
