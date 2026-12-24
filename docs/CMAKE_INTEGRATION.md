@@ -102,7 +102,7 @@ Predefined sets currently cover:
 | 6.0.5 | Unavailable |
 | 7.0.9, 7.0.10, 7.0.11, 7.0.12 | Available |
 | 8.0.9, 8.0.10, 8.0.12 | Unavailable |
-| 8.0.15, 9.0.0 | Available |
+| 8.0.15, 8.0.18, 9.0.0 | Available |
 | 9.0.7 | Unavailable |
 
 The ordered sets have been checked for patch applicability against clean JUCE
