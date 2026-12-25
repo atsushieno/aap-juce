@@ -1,6 +1,6 @@
-# AAP-JUCE: JUCE audio plugin and hosting support for AAP (Audio Plugins For Android)
+# AAP-JUCE: JUCE audio plugin and hosting support for AAP (AOSP Audio Plugins)
 
-AAP-JUCE is a part of [AAP (Audio Plugins For Android) project](https://github.com/atsushieno/aap-core) that integrates JUCE apps (plugins and hosts) to Android.
+AAP-JUCE is a part of [AAP (AOSP Audio Plugins) project](https://github.com/atsushieno/aap-core) that integrates JUCE apps (plugins and hosts) to Android.
 
 This repo is the place where we have the common JUCE integration support modules, CMake helpers, as well as various patches for handful of different JUCE versions.
 
