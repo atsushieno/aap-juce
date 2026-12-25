@@ -38,7 +38,8 @@ through AndroidX Startup:
   <activity
       android:name="org.androidaudioplugin.ui.compose.app.PluginManagerActivity"
       android:hardwareAccelerated="true"
-      android:exported="true">
+      android:exported="true"
+      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|colorMode">
     <intent-filter>
       <action android:name="android.intent.action.MAIN" />
       <category android:name="android.intent.category.LAUNCHER" />

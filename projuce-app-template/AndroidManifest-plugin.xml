@@ -10,7 +10,8 @@
 	android:allowBackup="true" android:label="@string/app_name"
 	android:supportsRtl="true" android:name="com.rmsl.juce.JuceApp"
 	android:hardwareAccelerated="false">
-    <activity android:name="org.androidaudioplugin.ui.compose.app.PluginManagerActivity" android:hardwareAccelerated="true" android:exported="true">
+    <activity android:name="org.androidaudioplugin.ui.compose.app.PluginManagerActivity" android:hardwareAccelerated="true" android:exported="true"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|colorMode">
       <intent-filter>
           <action android:name="android.intent.action.MAIN" />
           <category android:name="android.intent.category.LAUNCHER" />
